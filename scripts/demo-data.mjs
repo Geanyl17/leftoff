@@ -57,32 +57,34 @@ writeFileSync(join(root, 'client-dashboard', 'roles.ts'), 'export const roles = 
 
 let n = 0
 const id = () => (++n).toString(36).padStart(4, 'x')
-const task = (title, { note = '', status = 'paused', priority, ago = 3 * H, by = 'claude' } = {}) => ({
-  id: id(), title, status, ...(priority ? { priority } : {}), note, next: '', reason: '', branch: 'main', sessionId: '',
-  by, createdAt: now - ago - H, updatedAt: now - ago, history: []
+// turn: whose move it is, the plain line, and the minutes it takes
+const task = (title, { note = '', status = 'paused', priority, kind, ago = 3 * H, by = 'claude', turn } = {}) => ({
+  id: id(), title, status, ...(priority ? { priority } : {}), ...(kind ? { kind } : {}), note, next: '', reason: '', branch: 'main', sessionId: '',
+  by, createdAt: now - ago - H, updatedAt: now - ago, history: [],
+  ...(turn ? { turn: { who: turn[0], say: turn[1], ...(turn[2] ? { minutes: turn[2] } : {}), at: now - ago } } : {})
 })
-const entry = (text, ago, by = 'claude') => ({ id: id(), at: now - ago, by, text, sessionId: '', branch: 'main' })
+const entry = (text, ago, by = 'claude', agent) => ({ id: id(), at: now - ago, by, text, sessionId: agent ? `demo-${agent}` : '', branch: 'main', ...(agent ? { agent } : {}) })
 const p = (name) => join(root, name)
 
 const threads = {
   [p('client-dashboard')]: [
     task('Role-based access UI', { status: 'active', note: 'Permissions table is migrated; the settings page still shows every option to everyone.', ago: 2 * H }),
-    task("Review Sam's PR #215", { priority: 'high', note: 'Touches the export code I just changed.', ago: 5 * H, by: 'you' }),
-    task('Upgrade to Node 24', { note: 'Blocked on the PDF library; check its next release.', ago: 2 * D })
+    task("Review Sam's PR #215", { priority: 'high', note: 'Touches the export code I just changed.', ago: 5 * H, by: 'you', turn: ['you', "Read Sam's change to the export and say yes or no", 15] }),
+    task('Upgrade to Node 24', { note: 'Blocked on the PDF library; check its next release.', ago: 2 * D, turn: ['later', 'Wait for the next release of the PDF library'] })
   ],
   [p('recipe-box')]: [
-    task('Fix Android image upload crash', { priority: 'high', note: 'Crashes in ImagePicker on Android 15 with photos over 10 MB.', ago: 5 * H }),
+    task('Fix Android image upload crash', { priority: 'high', note: 'Crashes in ImagePicker on Android 15 with photos over 10 MB.', ago: 5 * H, turn: ['agent', 'Shrink large photos before they are uploaded', 60] }),
     task('Offline sync conflict handling', { status: 'active', note: 'Suggested: last-write-wins per field instead of per recipe.', ago: 6 * H }),
-    task('Ship a TestFlight build', { ago: 3 * D })
+    task('Ship a TestFlight build', { kind: 'check', ago: 3 * D, turn: ['you', 'Install the new build on your phone and save one recipe', 5] })
   ],
   [p('discord-study-bot')]: [
     task('Reminders fire twice after a restart', { priority: 'high', note: 'The scheduler re-registers jobs on boot without clearing the old ones.', ago: 26 * H }),
     task('Add /focus command', { status: 'done', ago: 27 * H })
   ],
-  [p('api-gateway')]: [task('Load test the new rate limits', { note: 'Suggested: k6 against staging at 2x peak.', ago: 30 * H })],
+  [p('api-gateway')]: [task('Load test the new rate limits', { note: 'Suggested: k6 against staging at 2x peak.', ago: 30 * H, turn: ['agent', 'Run a load test at twice the normal traffic', 30] })],
   [p('portfolio-site')]: [task('Write the recipe-box case study', { ago: 50 * H, by: 'you' })],
   [p('budget-tracker')]: [
-    task('Handle split transactions', { ago: 9 * D }),
+    task('Handle split transactions', { kind: 'waiting', ago: 9 * D, turn: ['other', 'The bank has to answer how split payments show in its export'] }),
     task('Auto-categorize by merchant', { note: 'Suggested, not started: map merchant names to categories after import.', ago: 9 * D })
   ]
 }
@@ -91,8 +93,8 @@ const log = {
   [p('client-dashboard')]: [entry('Fixed the CSV export timezone bug (PR #212) and migrated the permissions table for roles. The role UI is not wired up yet.', 2 * H)],
   [p('recipe-box')]: [entry('Added offline caching for saved recipes with SQLite and fixed the duplicate-save bug. Image upload still crashes on Android.', 5 * H)],
   [p('discord-study-bot')]: [entry('Pomodoro timers work in voice channels and /focus is done. Found that reminders fire twice after a restart.', 26 * H)],
-  [p('api-gateway')]: [entry('Added rate-limit headers and a Grafana panel for 429s. Limits are untested under real load.', 30 * H)],
-  [p('portfolio-site')]: [entry('Rewrote the projects page in Astro and added dark mode. Lighthouse is at 98.', 50 * H, 'you')],
+  [p('api-gateway')]: [entry('Added rate-limit headers and a Grafana panel for 429s. Limits are untested under real load.', 30 * H, 'you', 'codex')],
+  [p('portfolio-site')]: [entry('Rewrote the projects page in Astro and added dark mode. Lighthouse is at 98.', 50 * H, 'you', 'agy')],
   [p('budget-tracker')]: [entry('Imported last year’s bank CSVs and built the monthly category chart.', 9 * D)]
 }
 

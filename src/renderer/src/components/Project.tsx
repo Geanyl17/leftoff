@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Bot, Check, ChevronDown, CodeXml, Ellipsis, Flag, KeyRound, Pin, Plus, SquareTerminal } from 'lucide-react'
 import { timeAgo } from '@shared/time'
-import { AGENT_NAME, byUrgency, columnOf, dueLabel, todayYmd, type Thread, type ThreadAction } from '@shared/threads'
+import { AGENT_NAME, byUrgency, changedAt, columnOf, dueLabel, todayYmd, turnOf, type Thread, type ThreadAction } from '@shared/threads'
 import type { ProjectView } from '../lib/view'
 
 function TaskRow({ t, onAct }: { t: Thread; onAct: (a: ThreadAction) => void }) {
@@ -39,7 +39,9 @@ function TaskRow({ t, onAct }: { t: Thread; onAct: (a: ThreadAction) => void }) 
     )
   }
 
-  // One line per task: the title and what matters about it. The note is one click away.
+  // One line per task: the title and what matters about it, plus what the user has to do when it's their move. The note
+  // is one click away.
+  const turn = turnOf(t)
   return (
     <li className={`task ${col === 'doing' ? 'current' : ''}`}>
       <button className="check" title="Done" onClick={() => onAct({ type: 'done', id: t.id })}>
@@ -52,6 +54,7 @@ function TaskRow({ t, onAct }: { t: Thread; onAct: (a: ThreadAction) => void }) 
         {col === 'waiting' && <span className="now waiting">waiting</span>}
         {t.kind === 'check' && <span className="now check">check</span>}
         {t.due && <span className={`task-due ${late ? 'late' : ''}`}>{dueLabel(t.due, today)}</span>}
+        {turn?.who === 'you' && <span className="task-turn">{turn.say}</span>}
       </div>
     </li>
   )
@@ -187,18 +190,21 @@ export function Project({ v, highlight, flash, onLink, onVault }: { v: ProjectVi
         v.latest.map((e) => {
           // Side-by-side chats each get their own way back in.
           const chat = v.latest.length > 1 ? v.p.sessions.find((s) => s.id === e.sessionId) : undefined
+          // Codex and Antigravity keep their sessions elsewhere: the entry itself says which one to reopen.
+          const other = (e.agent === 'codex' || e.agent === 'agy') && e.sessionId ? e : undefined
           return (
             <p key={e.id} className={`session ${fullText === e.id ? '' : 'clamped'}`} onClick={() => setFullText(fullText === e.id ? '' : e.id)} title={fullText === e.id ? '' : 'Show all'}>
               {e.text}
               <span className="by">
                 {e.auto ? 'Recorded automatically' : e.agent ? AGENT_NAME[e.agent] : e.by === 'claude' ? 'Claude' : 'You'}, {timeAgo(e.at)}
-                {chat && (
+                {(chat || other) && (
                   <button
                     className="link resume"
-                    title={chat.title}
+                    title={chat?.title ?? `Reopen this session in ${AGENT_NAME[e.agent!]}`}
                     onClick={(ev) => {
                       ev.stopPropagation()
-                      api.open(v.id, 'claude', chat.id)
+                      if (chat) api.open(v.id, 'claude', chat.id)
+                      else api.open(v.id, 'session', e.sessionId)
                     }}
                   >
                     Resume
@@ -235,7 +241,7 @@ export function Project({ v, highlight, flash, onLink, onVault }: { v: ProjectVi
             {(now.length > 0 || showRest) && (
               <ul className="tasks">
                 {(now.length ? now : []).concat(showRest || !now.length ? rest : []).map((t) => (
-                  <TaskRow key={`${t.id}:${t.updatedAt}`} t={t} onAct={act} />
+                  <TaskRow key={`${t.id}:${changedAt(t)}`} t={t} onAct={act} />
                 ))}
               </ul>
             )}

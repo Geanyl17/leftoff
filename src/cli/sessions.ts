@@ -1,11 +1,11 @@
 import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
 import { basename, join } from 'path'
 import { homedir } from 'os'
-import { AGENT_NAME, tidyPath, type Agent, type LogEntry } from '@shared/threads'
+import { AGENT_NAME, resumeArgs, tidyPath, type Agent, type LogEntry } from '@shared/threads'
 import { timeAgo } from '@shared/time'
 
 // The other agents' sessions in a project, read straight from their transcripts: Claude
-// Code's and Kimi's (same format, separate folders) and Codex's rollouts. A session that
+// Code's and Kimi's (same format, separate folders), Codex's rollouts and Antigravity's conversations. A session that
 // was cut off (a usage limit, a closed terminal) never recorded anything, so the next
 // agent's brief says so and `leftoff tail` shows how it ended. Nothing here calls a model.
 
@@ -23,6 +23,9 @@ const CLAUDE_DIRS: [Agent, string][] = [
   ['kimi', join(homedir(), '.claude-kimi', 'projects')]
 ]
 const CODEX_SESSIONS = join(homedir(), '.codex', 'sessions')
+const AGY_HOME = join(homedir(), '.gemini', 'antigravity-cli')
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = Record<string, any>
 const DAY = 86_400_000
 const LOOKBACK = 2 * DAY
 
@@ -109,7 +112,57 @@ export function recentSessions(dirs: string[], now = Date.now()): AgentSession[]
       }
     }
   }
+  found.push(...agySessions(variants, now))
   return found.sort((a, b) => b.updated - a.updated)
+}
+
+/**
+ * Antigravity keeps a folder per conversation, named by its id, that doesn't say where it ran. The prompts typed by hand
+ * are listed with their folder in history.jsonl. A conversation that isn't there was run by a script or an
+ * orchestrator, which records its own work, so it is left out.
+ */
+function agySessions(variants: string[], now: number): AgentSession[] {
+  const recent: AgentSession[] = []
+  for (const id of ls(join(AGY_HOME, 'brain'))) {
+    const file = join(AGY_HOME, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
+    try {
+      const st = statSync(file)
+      if (now - st.mtimeMs < LOOKBACK) recent.push({ agent: 'agy', id, file, started: st.birthtimeMs || st.ctimeMs, updated: st.mtimeMs, size: st.size })
+    } catch {
+      // no transcript (yet)
+    }
+  }
+  if (!recent.length) return []
+  let typed: Json[] = []
+  try {
+    typed = readPart(join(AGY_HOME, 'history.jsonl'), -1024 * 1024, 1024 * 1024).split('\n').flatMap((l) => {
+      try {
+        return [JSON.parse(l) as Json]
+      } catch {
+        return []
+      }
+    })
+  } catch {
+    return []
+  }
+  const here = (folder: unknown): boolean => variants.some((v) => folder === v || String(folder ?? '').startsWith(v + '/'))
+  const folderOf = new Map(typed.filter((p) => p.conversationId).map((p) => [String(p.conversationId), p.workspace]))
+  return recent.filter((s) => {
+    if (folderOf.has(s.id)) return here(folderOf.get(s.id))
+    // The first prompt is listed before the conversation has its id: find it by its time and words.
+    try {
+      const head = readPart(s.file, 0, 64 * 1024)
+      const first = JSON.parse(head.slice(0, head.indexOf('\n') > 0 ? head.indexOf('\n') : undefined)) as Json
+      const at = Date.parse(first.created_at)
+      const hit = typed.find((p) => {
+        const words = String(p.display ?? '').trim().slice(0, 40)
+        return !p.conversationId && words && Math.abs(at - Number(p.timestamp)) < 20_000 && String(first.content ?? '').includes(words)
+      })
+      return !!hit && here(hit.workspace)
+    } catch {
+      return false // an unreadable or half-written transcript
+    }
+  })
 }
 
 // ─── How a session ended ────────────────────────────────────────────────────
@@ -120,9 +173,6 @@ const clip = (s: string, n: number): string => {
 }
 // Injected context and harness notices, not something the user typed.
 const isNoise = (t: string): boolean => !t.trim() || t.startsWith('<') || t.startsWith('[Request interrupted') || t.startsWith('# AGENTS.md')
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Json = Record<string, any>
 
 function claudeItems(o: Json, name: string): string[] {
   if (o.isSidechain || o.isMeta) return []
@@ -160,10 +210,25 @@ function codexItems(o: Json, name: string): string[] {
   return []
 }
 
+function agyItems(o: Json, name: string): string[] {
+  if (o.type === 'USER_INPUT') {
+    const text = /<USER_REQUEST>\n?([\s\S]*?)(?:<\/USER_REQUEST>|$)/.exec(String(o.content ?? ''))?.[1] ?? ''
+    return isNoise(text) ? [] : [`USER: ${clip(text, 700)}`]
+  }
+  if (o.type !== 'PLANNER_RESPONSE') return []
+  const out: string[] = typeof o.content === 'string' && o.content.trim() ? [`${name}: ${clip(o.content, 700)}`] : []
+  for (const c of Array.isArray(o.tool_calls) ? o.tool_calls : []) {
+    const what = c?.args?.CommandLine ?? c?.args?.Path ?? c?.args?.toolSummary ?? ''
+    // Values arrive quoted a second time ("\"ls\""), and a long one may have lost its closing quote.
+    if (what) out.push(`  (${c.name}: ${clip(String(what).replace(/^"|"$/g, '').replace(/\\"/g, '"'), 110)})`)
+  }
+  return out
+}
+
 /** The end of a session as plain lines: what the user asked, what the agent said, what it ran. Tool output is dropped. */
 export function sessionTail(s: AgentSession, maxChars = 6000): { lines: string[]; said: number } {
   const name = AGENT_NAME[s.agent].toUpperCase()
-  const parse = s.agent === 'codex' ? codexItems : claudeItems
+  const parse = s.agent === 'codex' ? codexItems : s.agent === 'agy' ? agyItems : claudeItems
   let items: string[] = []
   // Transcripts run to hundreds of megabytes; the end is enough. Tool output can be huge,
   // so widen once if the first slice held little conversation.
@@ -192,7 +257,7 @@ export function sessionTail(s: AgentSession, maxChars = 6000): { lines: string[]
 }
 
 /** How to reopen a session in the agent that ran it. */
-export const resumeCommand = (s: AgentSession): string => (s.agent === 'codex' ? `codex resume ${s.id}` : `${s.agent} --resume ${s.id}`)
+export const resumeCommand = (s: AgentSession): string => resumeArgs(s.agent, s.id).join(' ')
 
 // ─── What the brief says about them ─────────────────────────────────────────
 
@@ -235,7 +300,7 @@ export function sessionNotes(dirs: string[], log: LogEntry[], self: { agent?: Ag
     }
     if (said < 2) continue // opened and closed, or nothing to pick up
     out.push(
-      `Not recorded: a ${AGENT_NAME[s.agent]} session stopped ${timeAgo(s.updated, now)} ${recorded ? 'and kept working after its last summary' : 'without recording what it did'}. Before continuing its work, read how it ended: \`leftoff tail\`.`
+      `Not recorded: ${s.agent === 'agy' ? 'an' : 'a'} ${AGENT_NAME[s.agent]} session stopped ${timeAgo(s.updated, now)} ${recorded ? 'and kept working after its last summary' : 'without recording what it did'}. Before continuing its work, read how it ended: \`leftoff tail\`.`
     )
     break
   }

@@ -4,21 +4,28 @@ import { timeAgo } from '@shared/time'
 import {
   COLUMNS,
   KINDS,
+  TURNS,
+  TURN_TITLE,
   actionsToColumn,
+  byTurn,
   byUrgency,
   columnOf,
   dueLabel,
+  minutesLabel,
   todayYmd,
+  turnOf,
   type Column,
   type Kind,
   type Thread,
-  type ThreadAction
+  type ThreadAction,
+  type TurnWho
 } from '@shared/threads'
 import type { ProjectView } from '../lib/view'
 
 // Every project's tasks on one board, in four columns:
 // To do, Doing, Waiting, Done. Priority is a flag on the card, not a column. Each column
-// is sorted overdue first, then by due date, then flagged. Ideas stay out of the way.
+// is sorted overdue first, then by due date, then flagged. Ideas stay out of the way. The
+// buttons above it narrow the board down to whose move it is.
 
 const DONE_DAYS = 7 // older finished tasks drop off the board (still in each project's history)
 const KIND_LABEL: Record<Kind, string> = { work: 'Work', waiting: 'Waiting on someone', check: 'Needs a check', idea: 'Idea' }
@@ -61,6 +68,7 @@ function TaskCard({
   const col = columnOf(t)
   const today = todayYmd()
   const late = Boolean(t.due && t.due < today && col !== 'done')
+  const turn = turnOf(t)
 
   if (editing) {
     const save = async (): Promise<void> => {
@@ -127,6 +135,13 @@ function TaskCard({
         {t.priority === 'high' && col !== 'done' && <Flag size={12} className="ticket-flag" aria-label="Flagged" />}
         {t.title}
       </div>
+      {turn && (
+        <div className={`ticket-note turn-${turn.who}`}>
+          {turn.who === 'you' ? '' : `${TURN_TITLE[turn.who]}: `}
+          {turn.say}
+          {turn.minutes ? ` (${minutesLabel(turn.minutes)})` : ''}
+        </div>
+      )}
       <div className="ticket-foot">
         {showProject && <span className="ticket-project">{v.name}</span>}
         {col === 'done' ? (
@@ -262,16 +277,19 @@ export function Board({ views }: { views: ProjectView[] }) {
   const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null)
   const [project, setProject] = useState('')
   const [showIdeas, setShowIdeas] = useState(false)
+  const [side, setSide] = useState<TurnWho | null>(null)
   const [error, setError] = useState('')
 
   const all: Card[] = views.flatMap((v) => [...v.tasks, ...v.done].map((t) => ({ t, v, key: `${v.id}\n${t.id}` })))
   const ideas = all.filter((x) => x.t.kind === 'idea' && x.t.status !== 'done').length
-  const cards = all.filter((x) => (!project || x.v.id === project) && (showIdeas || x.t.kind !== 'idea' || x.t.status === 'done'))
+  const here = all.filter((x) => !project || x.v.id === project)
+  const cards = here.filter((x) => (side ? turnOf(x.t)?.who === side : showIdeas || x.t.kind !== 'idea' || x.t.status === 'done'))
+  const sides = TURNS.map((who) => ({ who, n: here.filter((x) => turnOf(x.t)?.who === who).length })).filter((s) => s.n || s.who === side)
   const inColumn = (c: Column): Card[] => {
     const items = cards.filter((x) => columnOf(x.t) === c)
     if (c === 'done')
       return items.filter((x) => Date.now() - x.t.updatedAt < DONE_DAYS * 86_400_000).sort((a, b) => b.t.updatedAt - a.t.updatedAt)
-    return items.sort((a, b) => byUrgency(a.t, b.t))
+    return items.sort((a, b) => (side ? byTurn(a.t, b.t) : byUrgency(a.t, b.t)))
   }
 
   const move = async (card: Card, to: Column): Promise<void> => {
@@ -301,7 +319,12 @@ export function Board({ views }: { views: ProjectView[] }) {
             </option>
           ))}
         </select>
-        {ideas > 0 && (
+        {sides.map((s) => (
+          <button key={s.who} className={`btn side ${side === s.who ? 'on' : ''}`} onClick={() => setSide(side === s.who ? null : s.who)}>
+            {TURN_TITLE[s.who]} <span className="count">{s.n}</span>
+          </button>
+        ))}
+        {ideas > 0 && !side && (
           <button className="link" onClick={() => setShowIdeas(!showIdeas)}>
             {showIdeas ? 'Hide ideas' : `${ideas} idea${ideas === 1 ? '' : 's'} hidden`}
           </button>

@@ -18,7 +18,7 @@ import {
 } from '@shared/types'
 import { scanClaudeSessions } from './claude'
 import { mapLimit } from './util'
-import { readData } from './threadStore'
+import { readForDisplay } from './threadStore'
 
 const run = promisify(execFile)
 
@@ -340,7 +340,7 @@ export async function scanProjects(roots: string[]): Promise<{ projects: Project
   const { byProject, byId, unassigned } = await scanClaudeSessions(scanned.map((p) => ({ id: p.id, paths: [p.path, ...p.repos.map((r) => r.path)] })))
 
   // Folderless projects: just their linked Claude sessions.
-  const allCustom = Object.values(readData().custom)
+  const allCustom = Object.values(readForDisplay().data.custom)
   const linked = new Set(allCustom.flatMap((c) => c.sessions))
   const custom = allCustom.filter((c) => !c.boundTo)
   const virtual: ProjectScan[] = custom.map((c) => {

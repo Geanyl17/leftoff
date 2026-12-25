@@ -2,7 +2,7 @@
 
 **Pick up any project in seconds, without spending your time or your tokens getting back up to speed.**
 
-Left Off is a desktop app that opens when you log in. For every project, it shows what you did last session and what's still open. You don't keep it up to date yourself: [Claude Code](https://code.claude.com/docs) writes the notes while you work, at a cost of a few hundred tokens per session.
+Left Off is a skill for coding agents, with a command and a desktop app behind it. The skill teaches [Claude Code](https://code.claude.com/docs) (and Codex, Kimi or Antigravity) to write down what got done, what's still open and whose move it is, while you work. The app shows that for every project when you log in, and the next agent session starts out knowing it too. It costs a few hundred tokens per session.
 
 ![Left Off's list view: each project shows its last session and its ongoing tasks](docs/list.png)
 
@@ -12,13 +12,16 @@ Left Off is a desktop app that opens when you log in. For every project, it show
 - **People without much time.** You get an hour after work or between meetings, and you don't want to spend the first fifteen minutes reading git logs and scrolling old chats.
 - **People watching their token budget.** On a Claude plan with usage limits, every "remind me what we were doing" and every "read the repo and catch up" eats into it.
 
-## Why I made this
+## What you'd use it for
 
-I have ADHD, and I work on too many things at once: a few apps at my day job plus a pile of side projects. Every time I switched projects I lost my place. I didn't forget what the code does. I forgot what *I* was in the middle of: the bug I was chasing, the fix Claude suggested that I said I'd come back to, the branch I left half-done.
+- **Coming back to a project.** You open it after a week and see the bug you were chasing and the branch that's half-done, without digging through commits and chats.
+- **Getting sidetracked.** You drop one thing for another, or pass over a fix the agent suggested. Both become tasks right then, instead of being buried in an old chat.
+- **Running out of usage mid-task.** Open the project in another agent and it carries on from the same notes. You don't explain anything again.
+- **Running several chats at once.** Each one sees what the others are working on.
+- **Finding out what needs you.** Every open task can say whose move it is: yours, an agent's, or someone else's.
+- **Letting an agent use a server or a password** by name, without pasting the address or the value into a chat.
 
-Getting it back cost me twice. It cost time, digging through commits and chats. And it cost tokens, because I had Claude re-read the code or resumed a huge old session just to get the thread back. I'm on a Pro plan, so tokens are something I actually watch.
-
-To-do apps never stuck, because they only work if you remember to update them, and that's the part my brain skips. So Left Off doesn't rely on me remembering. Claude Code is already in the room for most of my work, so it writes things down as it goes, in a sentence or two. When I sit back down, the app tells me where I was, and the next Claude session already knows too.
+To-do apps only work if you remember to update them. Here the agent does it, because it's already there while the work happens.
 
 ## What it shows
 
@@ -50,11 +53,13 @@ You can also add, edit, drag and tick off tasks yourself, or write a session not
 
 ## Switching between agents
 
-If you use more than one coding agent, Left Off is the handoff between them. It knows Claude Code, Codex, and Kimi (Claude Code pointed at the Kimi API with its own config folder, `~/.claude-kimi`). Whichever one you open in a project gets the same brief, so when one runs out of usage you carry on in another without explaining anything again.
+If you use more than one coding agent, Left Off is the handoff between them. It knows Claude Code, Codex, Antigravity (`agy`), and Kimi (Claude Code pointed at the Kimi API with its own config folder, `~/.claude-kimi`). Whichever one you open in a project gets the same brief, so when one runs out of usage you carry on in another without explaining anything again.
 
 - **Every entry says which agent wrote it, and where the work is:** the branch, and the worktree folder if there is one. Git worktrees kept beside a repo record into that repo's project.
 - **`leftoff show <task>`** prints one task in full: the whole note, the next step, where the work is, its history, and the command that reopens the session that last touched it.
 - **`leftoff tail`** shows how another agent's last session ended, read from its own transcript. The brief points to it when a session stopped without recording anything. It reads local files only; no model is called.
+
+- **Every open task can say whose move it is,** in one plain line: `leftoff turn <task> you "Open the pricing page on your phone and check that the table scrolls" --minutes 2`. The app shows yours at the top of the window, quickest first, and the board filters by whose move it is: yours, an agent's, someone else's, or not yet. `leftoff turn` lists them in the terminal. The line goes away when the task changes, so an old one never lingers.
 
 `npm run setup` connects Claude Code. For Codex, link `claude-skill/` to `~/.codex/skills/leftoff` and add a `SessionStart` hook that runs `leftoff hook session-start` to `~/.codex/hooks.json`. For a second Claude Code config folder, do the same in that folder's `skills/` and `settings.json`.
 
@@ -64,13 +69,13 @@ If you use more than one coding agent, Left Off is the handoff between them. It 
 
 **Time.** There's nothing to maintain and nothing to set up per project. At login you glance at two things per project, and each card has buttons to jump straight back in. **VS Code** or **Terminal** opens the folder, and **Resume Claude** reopens the last Claude session when you want its full history.
 
-**Tokens.** Here's everything Left Off adds to Claude's context, measured on my own projects:
+**Tokens.** Here's everything Left Off adds to Claude's context, roughly:
 
 | What | Tokens | When |
 | --- | --- | --- |
 | The project's brief, from the session-start hook | ~300–500 | once per new session |
 | The skill's description | ~200 | always (that's how Claude Code skills work) |
-| The skill's instructions | ~1,500 | only when Claude records something |
+| The skill's instructions | ~2,100 | only when Claude records something |
 | `leftoff did` / `leftoff task` | ~100–200 per command | end of a session, or when you change direction |
 | The safety net, on Haiku | ~6,000 per missed session | at most every 8 hours, only for sessions Claude didn't record. You can turn it off. |
 
@@ -89,7 +94,7 @@ Where it saves tokens is the start of each session. The brief is already in cont
 
 You'll need:
 
-- **Linux.** I use Fedora with KDE Plasma. Other desktops that follow the XDG autostart spec should work. macOS and Windows aren't supported yet.
+- **Linux.** Developed on Fedora with KDE Plasma. Other desktops that follow the XDG autostart spec should work. macOS and Windows aren't supported yet.
 - **Node.js 22+ and git.**
 - **Claude Code**, installed and logged in, for the recording.
 - **`secret-tool`** (from libsecret), for passwords.
@@ -127,7 +132,7 @@ Left Off reads your Claude Code transcripts from `~/.claude/projects` (and `~/.c
 
 ## Status
 
-This is early. I built it for myself and use it every day, so expect rough edges. Issues and pull requests are welcome, especially for macOS and Windows support.
+This is early, so expect rough edges. Issues and pull requests are welcome, especially for macOS and Windows support.
 
 ## Development
 

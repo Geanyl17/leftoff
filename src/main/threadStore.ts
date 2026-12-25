@@ -1,4 +1,4 @@
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
 import type { LogEntry, Thread } from '@shared/threads'
@@ -12,6 +12,8 @@ import type { Connection, CustomProject, SecretRef } from '@shared/types'
 export const DATA_DIR = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'leftoff')
 export const THREADS_FILE = join(DATA_DIR, 'threads.json')
 const LOCK_FILE = THREADS_FILE + '.lock'
+const BACKUP_DIR = join(DATA_DIR, 'backups')
+const BACKUPS_KEPT = 14
 
 export type ThreadDb = Record<string, Thread[]>
 export type LogDb = Record<string, LogEntry[]>
@@ -23,19 +25,49 @@ export interface LeftOffData {
   custom: CustomDb
   connections: Record<string, Connection>
   secrets: Record<string, SecretRef> // names only; values are in the system keyring
+  extra?: Record<string, unknown> // sections this version doesn't know, written back as they were
 }
 
-export function readData(): LeftOffData {
+const emptyData = (): LeftOffData => ({ threads: {}, log: {}, custom: {}, connections: {}, secrets: {} })
+
+const backups = (): string[] => {
   try {
-    const raw = JSON.parse(readFileSync(THREADS_FILE, 'utf8'))
-    return { threads: raw.projects ?? {}, log: raw.log ?? {}, custom: raw.custom ?? {}, connections: raw.connections ?? {}, secrets: raw.secrets ?? {} }
+    return readdirSync(BACKUP_DIR).filter((f) => /^threads-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort()
   } catch {
-    return { threads: {}, log: {}, custom: {}, connections: {}, secrets: {} }
+    return []
   }
 }
 
-export const readThreads = (): ThreadDb => readData().threads
-export const readLog = (): LogDb => readData().log
+/** Everything recorded. No file yet means nothing recorded; a file that can't be read is an error, never "nothing". */
+export function readData(): LeftOffData {
+  let problem: string
+  try {
+    const { version: _version, projects, log, custom, connections, secrets, ...extra } = JSON.parse(readFileSync(THREADS_FILE, 'utf8'))
+    return { threads: projects ?? {}, log: log ?? {}, custom: custom ?? {}, connections: connections ?? {}, secrets: secrets ?? {}, extra }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyData()
+    problem = err instanceof Error ? err.message : String(err)
+  }
+  const newest = backups().pop()
+  throw new Error(
+    `${THREADS_FILE} can't be read (${problem}), so nothing was changed. ${newest ? `Newest daily copy: ${join(BACKUP_DIR, newest)}` : 'There is no daily copy yet.'}`
+  )
+}
+
+let lastGood: LeftOffData | null = null
+
+/** For the app's window: with a damaged file it keeps showing the last good read, and says what is wrong. */
+export function readForDisplay(): { data: LeftOffData; error: string } {
+  try {
+    lastGood = readData()
+    return { data: lastGood, error: '' }
+  } catch (err) {
+    return { data: lastGood ?? emptyData(), error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export const readThreads = (): ThreadDb => readForDisplay().data.threads
+export const readLog = (): LogDb => readForDisplay().data.log
 
 const sleep = (ms: number): void => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -43,7 +75,7 @@ const sleep = (ms: number): void => {
 
 function lock(): () => void {
   mkdirSync(DATA_DIR, { recursive: true })
-  const deadline = Date.now() + 3000
+  const deadline = Date.now() + 5000
   for (;;) {
     try {
       closeSync(openSync(LOCK_FILE, 'wx'))
@@ -62,8 +94,24 @@ function lock(): () => void {
         // raced with its owner releasing it
       }
       if (Date.now() > deadline) throw new Error(`Timed out waiting for ${LOCK_FILE}`)
-      sleep(25)
+      sleep(20 + Math.floor(Math.random() * 25))
     }
+  }
+}
+
+// The day's first change keeps a copy of the file as it was; the last two weeks of copies stay.
+function backUpOnceADay(): void {
+  try {
+    const now = new Date()
+    const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+    const copy = join(BACKUP_DIR, `threads-${day}.json`)
+    if (existsSync(copy) || !existsSync(THREADS_FILE)) return
+    mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 })
+    copyFileSync(THREADS_FILE, `${copy}.tmp`)
+    renameSync(`${copy}.tmp`, copy)
+    for (const old of backups().slice(0, -BACKUPS_KEPT)) unlinkSync(join(BACKUP_DIR, old))
+  } catch {
+    // A missing copy must not stop someone from recording their work.
   }
 }
 
@@ -72,11 +120,18 @@ export function updateData<T>(fn: (data: LeftOffData) => T): T {
   try {
     const data = readData()
     const result = fn(data)
+    backUpOnceADay()
     const tmp = `${THREADS_FILE}.${process.pid}.tmp`
-    writeFileSync(
-      tmp,
-      JSON.stringify({ version: 2, projects: data.threads, log: data.log, custom: data.custom, connections: data.connections, secrets: data.secrets }, null, 2)
-    )
+    const fd = openSync(tmp, 'w')
+    try {
+      writeFileSync(
+        fd,
+        JSON.stringify({ ...data.extra, version: 2, projects: data.threads, log: data.log, custom: data.custom, connections: data.connections, secrets: data.secrets }, null, 2)
+      )
+      fsyncSync(fd) // on disk before it takes the old file's place, so a power cut can't leave an empty one
+    } finally {
+      closeSync(fd)
+    }
     renameSync(tmp, THREADS_FILE)
     return result
   } finally {

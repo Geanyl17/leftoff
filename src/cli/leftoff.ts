@@ -5,25 +5,39 @@ import { homedir } from 'os'
 import { timeAgo } from '@shared/time'
 import {
   AGENT_NAME,
+  AUTONOMIES,
   COLUMNS,
   KINDS,
+  TURNS,
+  TURN_TITLE,
   actionsToColumn,
   applyThreadAction,
+  byTurn,
+  byUrgency,
   columnOf,
   describeProject,
   dueLabel,
   findThread,
+  lastTouchedBy,
+  minutesLabel,
   recordSession,
+  resumeArgs,
   sortThreads,
   tidyPath,
+  todayYmd,
+  turnOf,
   whereLabel,
   whoLabel,
   type Agent,
+  type Autonomy,
   type Column,
+  type ExternalLinks,
   type Kind,
   type Priority,
+  type Thread,
   type ThreadAction,
-  type ThreadCtx
+  type ThreadCtx,
+  type TurnWho
 } from '@shared/threads'
 import { DATA_DIR, bindCustom, mergeCustom, readData, updateData, upsertCustom } from '../main/threadStore'
 import { autolog } from './autolog'
@@ -38,13 +52,15 @@ import { realpathSync } from 'fs'
 
 const USAGE = `leftoff: record what got done and what's still ongoing (shown in the Left Off app)
 
-  leftoff status [--all]               last session + what's open in the project you're in
-  leftoff show <task>                  everything about one task: full note, next step, where the work is, history
-  leftoff tail [--agent claude|codex|kimi] [--session <id>] [--list]
+  leftoff board [--json] [--all] [--stale-hours N]
+                                       cross-project snapshot of open tasks, check items, stale doing & git state
+  leftoff status [--all] [--json]      last session + what's open in the project you're in
+  leftoff show <task> [--json]         everything about one task: full note, next step, where the work is, history
+  leftoff tail [--agent claude|codex|kimi|agy] [--session <id>] [--list] [--json]
                                        how the last session of another agent or chat ended, from its transcript
   leftoff did "<summary>"              what got done this session (re-running replaces it)
-  leftoff task "<title>" [--note ..] [--priority high|low]   add an open task
-  leftoff update <task> [--note ..] [--next ..] [--title ..] [--priority high|low]
+  leftoff task "<title>" [--note ..] [--next ..] [--label ..] [--due ..] [--priority high|low]   add an open task
+  leftoff update <task> [--note ..] [--next ..] [--title ..] [--label ..] [--due ..] [--priority high|low]
   leftoff done <task>                  mark a task finished
   leftoff start "<title>"              add a task straight into Doing
   leftoff resume <task>                put an existing task back in Doing
@@ -54,6 +70,13 @@ const USAGE = `leftoff: record what got done and what's still ongoing (shown in 
   leftoff due <task> <YYYY-MM-DD|none> set or clear a due date
   leftoff label <task> work|waiting|check|idea  what sort of task it is
   leftoff goal <task> "<goal title>"|none        file a task under a goal
+  leftoff turn <task> you|agent|other|later "<one plain line>" [--minutes N]
+                                       say whose move it is and what they have to do ("leftoff turn <task> none" clears it)
+  leftoff turn [you|agent|other|later] [--all] [--json]   whose move everything is, across every project
+  leftoff link <task> [--linear ..] [--linear-key ..] [--discord ..] [--obsidian ..] [--pr ..] [--herdr ..] [--sync-hash ..]
+                                       attach or clear (none) external references on a task
+  leftoff autonomy <task> human|auto-plan|auto-run|none
+                                       set how much autonomy background orchestrators have on a task
   leftoff setup [--check]              connect Claude Code (command, skill, session-start hook)
   leftoff project "<name>"             track a session that isn't in a project folder
   leftoff bind <folder>                give that project its folder (e.g. after cloning its repo)
@@ -68,6 +91,7 @@ const USAGE = `leftoff: record what got done and what's still ongoing (shown in 
   leftoff secret get <name> | leftoff secret rm <name> | leftoff secrets
 
   <task> is an id or part of the title. --project <dir or name> works on another project.
+  A command that changes something refuses an option it doesn't take, and changes nothing.
   Run from a git worktree of a project, it records into that project.`
 
 // ─── Arguments ──────────────────────────────────────────────────────────────
@@ -77,18 +101,60 @@ interface Args {
   flags: Record<string, string>
 }
 
-const SWITCHES = new Set(['all', 'dry-run', 'list', 'check'])
+const SWITCHES = new Set(['all', 'dry-run', 'list', 'check', 'json'])
 
-function parseArgs(argv: string[]): Args {
+// The options each command takes, besides --project and --session. A command that changes something refuses any
+// other: skipping over it is how `done --id abcd` or `done --help` used to close whatever was in Doing. A command
+// that only shows something says so and carries on.
+const OPTIONS: Record<string, string[]> = {
+  board: ['json', 'all', 'stale-hours'],
+  status: ['json', 'all', 'stale-hours'],
+  show: ['json', 'stale-hours'],
+  tail: ['agent', 'list', 'json', 'chars'],
+  autolog: ['transcript', 'dry-run'],
+  task: ['note', 'next', 'priority', 'label', 'due'],
+  start: ['note', 'next', 'priority', 'label', 'due'],
+  update: ['title', 'note', 'next', 'priority', 'label', 'due'],
+  park: ['reason', 'note', 'next'],
+  done: ['note'],
+  link: ['linear', 'linear-key', 'discord', 'obsidian', 'pr', 'herdr', 'sync-hash', 'json'],
+  autonomy: ['json'],
+  turn: ['minutes', 'all', 'json'],
+  server: ['key', 'note'],
+  secret: ['note']
+}
+const SAME_AS: Record<string, string> = { ls: 'status', add: 'task', new: 'start', note: 'update', pause: 'park', finish: 'done' }
+const ONLY_SHOWS = new Set(['board', 'status', 'ls', 'show', 'tail', 'servers', 'secrets', 'roots'])
+
+function parseArgs(command: string, argv: string[]): Args {
+  const takes = OPTIONS[SAME_AS[command] ?? command] ?? []
+  const isOption = (name: string): boolean => name === 'project' || name === 'session' || takes.includes(name)
+  const onlyShows = ONLY_SHOWS.has(command) || (command === 'server' && argv[0] !== 'add' && argv[0] !== 'rm')
+  const known = (name: string): boolean => {
+    if (isOption(name)) return true
+    const list = takes.map((o) => `--${o}`).join(', ')
+    if (onlyShows) {
+      console.error(`leftoff ${command} has no --${name}; ignored.${list ? ` It takes ${list}.` : ''}`)
+      return false
+    }
+    const tip = name === 'id' ? ` Give the id on its own: leftoff ${command} <id>.` : ''
+    throw new Error(`leftoff ${command} has no --${name}, so nothing was changed.${tip} ${list ? `It takes ${list}.` : 'It takes no options of its own.'}`)
+  }
   const positional: string[] = []
   const flags: Record<string, string> = {}
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a.startsWith('--')) {
       const eq = a.indexOf('=')
-      if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1)
-      else if (SWITCHES.has(a.slice(2))) flags[a.slice(2)] = '' // takes no value, so it never swallows the next flag
-      else flags[a.slice(2)] = argv[++i] ?? ''
+      const name = eq > 0 ? a.slice(2, eq) : a.slice(2)
+      if (!known(name)) continue
+      if (eq > 0) flags[name] = a.slice(eq + 1)
+      else if (SWITCHES.has(name)) flags[name] = '' // takes no value, so it never swallows the next flag
+      else {
+        const value = argv[++i]
+        if (value === undefined || (value.startsWith('--') && isOption(value.slice(2)))) throw new Error(`--${name} needs a value, so nothing was changed.`)
+        flags[name] = value
+      }
     } else positional.push(a)
   }
   return { positional, flags }
@@ -96,15 +162,169 @@ function parseArgs(argv: string[]): Args {
 
 // ─── Project ────────────────────────────────────────────────────────────────
 
-function roots(): string[] {
+function readConfig(): { settings?: { roots?: string[] }; meta?: Record<string, { alias?: string; category?: string; status?: string; pinned?: boolean; hidden?: boolean }> } {
   try {
-    const config = JSON.parse(readFileSync(join(DATA_DIR, 'config.json'), 'utf8'))
-    if (Array.isArray(config.settings?.roots) && config.settings.roots.length) return config.settings.roots
+    return JSON.parse(readFileSync(join(DATA_DIR, 'config.json'), 'utf8'))
   } catch {
-    // app hasn't written settings yet
+    return {}
   }
+}
+
+function roots(): string[] {
+  const config = readConfig()
+  if (Array.isArray(config.settings?.roots) && config.settings.roots.length) return config.settings.roots
   const found = detectRoots()
   return found.length ? found : [join(homedir(), 'code')]
+}
+
+function gitSummary(dir: string): { branch: string; dirty: number; ahead: number; behind: number } | null {
+  if (!dir || !existsSync(dir)) return null
+  const branch = currentBranch(dir)
+  const porcelain = git(dir, 'status', '--porcelain')
+  const dirty = porcelain ? porcelain.split('\n').filter(Boolean).length : 0
+  let ahead = 0
+  let behind = 0
+  const lr = git(dir, 'rev-list', '--left-right', '--count', '@{u}...HEAD')
+  if (lr) {
+    const [b, a] = lr.split(/\s+/).map((x) => Number.parseInt(x, 10) || 0)
+    behind = b
+    ahead = a
+  }
+  if (!branch && !dirty && !ahead && !behind && !existsSync(join(dir, '.git'))) return null
+  return { branch, dirty, ahead, behind }
+}
+
+function serializeTask(t: Thread, project: { id: string; name: string }, now: number, staleMs: number, today: string) {
+  const col = columnOf(t)
+  const stale = col === 'doing' && now - t.updatedAt >= staleMs
+  const overdue = !!t.due && t.status !== 'done' && t.due < today
+  return {
+    id: t.id,
+    projectId: project.id,
+    projectName: project.name,
+    title: t.title,
+    column: col,
+    status: t.status,
+    kind: t.kind ?? 'work',
+    priority: t.priority ?? 'low',
+    flagged: t.priority === 'high',
+    due: t.due ?? null,
+    overdue,
+    goal: t.goal ?? null,
+    note: t.note,
+    next: t.next,
+    reason: t.reason,
+    branch: t.branch,
+    dir: t.dir ?? null,
+    by: t.by,
+    agent: t.agent ?? null,
+    sessionId: t.sessionId || null,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    planAt: t.planAt ?? null,
+    autonomy: t.autonomy ?? null,
+    links: t.links ?? {},
+    turn: turnOf(t) ?? null,
+    stale,
+    history: t.history
+  }
+}
+
+function buildBoard(includeAll: boolean, staleHours: number) {
+  const now = Date.now()
+  const today = todayYmd(now)
+  const staleMs = Math.max(0.1, staleHours) * 3600_000
+  const data = readData()
+  const config = readConfig()
+  const metaMap = config.meta ?? {}
+  const known = new Map<string, { id: string; name: string; path: string; custom: boolean }>()
+
+  for (const root of roots()) {
+    let entries: string[] = []
+    try {
+      entries = readdirSync(root)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.startsWith('.')) continue
+      const full = join(root, entry)
+      const p = projectFor(full, roots())
+      if (p && !known.has(p.id)) known.set(p.id, { id: p.id, name: p.name, path: p.id, custom: false })
+    }
+  }
+  for (const c of Object.values(data.custom)) {
+    if (c.boundTo) continue
+    if (!known.has(c.id)) known.set(c.id, { id: c.id, name: c.name, path: '', custom: true })
+  }
+  for (const pid of [...Object.keys(data.threads), ...Object.keys(data.log)]) {
+    if (known.has(pid)) continue
+    if (pid.startsWith('custom:')) {
+      const c = data.custom[pid]
+      if (c?.boundTo) continue
+      known.set(pid, { id: pid, name: c?.name ?? pid.slice(7), path: '', custom: true })
+    } else {
+      known.set(pid, { id: pid, name: pid.split('/').pop() ?? pid, path: pid, custom: false })
+    }
+  }
+
+  type BoardProject = {
+    id: string
+    name: string
+    folderName: string
+    path: string
+    custom: boolean
+    category: string
+    pinned: boolean
+    hidden: boolean
+    git: ReturnType<typeof gitSummary>
+    lastSession: ReturnType<typeof readData>['log'][string][number] | null
+    recentSessions: ReturnType<typeof readData>['log'][string]
+    tasks: ReturnType<typeof serializeTask>[]
+  }
+  const projects: BoardProject[] = []
+  const summary = { projects: 0, totalOpen: 0, doing: 0, check: 0, waiting: 0, flagged: 0, overdue: 0, staleDoing: 0 }
+
+  for (const p of known.values()) {
+    const m = metaMap[p.id]
+    if (!includeAll && m?.hidden) continue
+    const rawThreads = data.threads[p.id] ?? []
+    const rawLog = data.log[p.id] ?? []
+    const openRaw = rawThreads.filter((t) => t.status !== 'done').sort(byUrgency)
+    const tasks = (includeAll ? sortThreads(rawThreads) : openRaw).map((t) => serializeTask(t, p, now, staleMs, today))
+    const gitState = p.custom ? null : gitSummary(p.path)
+    const hasActivity = openRaw.length > 0 || rawLog.length > 0 || (gitState?.dirty ?? 0) > 0
+    if (!includeAll && !hasActivity) continue
+
+    for (const t of tasks) {
+      if (t.status === 'done') continue
+      if (t.kind !== 'idea') summary.totalOpen++
+      if (t.column === 'doing') summary.doing++
+      if (t.kind === 'check') summary.check++
+      if (t.column === 'waiting') summary.waiting++
+      if (t.flagged) summary.flagged++
+      if (t.overdue) summary.overdue++
+      if (t.stale) summary.staleDoing++
+    }
+    summary.projects++
+    projects.push({
+      id: p.id,
+      name: m?.alias || p.name,
+      folderName: p.name,
+      path: p.path,
+      custom: p.custom,
+      category: m?.category ?? 'side',
+      pinned: !!m?.pinned,
+      hidden: !!m?.hidden,
+      git: gitState,
+      lastSession: rawLog[0] ?? null,
+      recentSessions: rawLog.slice(0, 5),
+      tasks
+    })
+  }
+
+  projects.sort((a, b) => Number(b.pinned) - Number(a.pinned) || (b.lastSession?.at ?? 0) - (a.lastSession?.at ?? 0) || a.name.localeCompare(b.name))
+  return { schemaVersion: 1, generatedAt: now, today, staleHours, summary, projects }
 }
 
 function resolveProject(dir: string): { id: string; name: string } | null {
@@ -187,17 +407,24 @@ function brief(project: { id: string; name: string }, self: Who): string {
 
 // What every session is told, so the user never has to paste an IP, a key path or a
 // password into a prompt. Names and hosts only: password values stay in the keyring.
-function accessNote(d: ReturnType<typeof readData>): string {
-  const name = (id?: string): string => (id ? (d.custom[id]?.name ?? id.split('/').pop() ?? id) : '')
+// Every session reads this, so it has what this project uses and only points to the rest.
+function accessNote(d: ReturnType<typeof readData>, projectId?: string): string {
   const servers = Object.values(d.connections)
   const secrets = Object.values(d.secrets)
+  const here = (x: { project?: string }): boolean => !x.project || x.project === projectId
   const lines: string[] = []
   if (servers.length) {
-    lines.push("Servers the user has saved in Left Off. Connect with `leftoff ssh <name> '<command>'` (keys are handled), not by typing ssh details:")
-    for (const s of servers) lines.push(`  ${s.name}: ${s.user}@${s.host}${s.port ? `:${s.port}` : ''}${s.project ? ` (project ${name(s.project)})` : ''}${s.note ? `, ${s.note}` : ''}`)
+    lines.push("Servers the user has saved in Left Off. Connect with `leftoff ssh <name> '<command>'` (keys and addresses are handled):")
+    for (const s of servers.filter(here)) lines.push(`  ${s.name}${s.note ? `, ${s.note}` : ''}`)
+    const others = servers.filter((s) => !here(s))
+    if (others.length) lines.push(`  For other projects: ${others.map((s) => s.name).join(', ')}`)
   }
   if (secrets.length) {
-    lines.push(`Passwords in the user's keyring (names only): ${secrets.map((s) => s.name).join(', ')}. Use one without it entering the conversation: \`leftoff secret run VAR=<name> -- <command>\`. \`leftoff secret get <name>\` prints it; only when the value itself is needed.`)
+    const mine = secrets.filter(here)
+    const others = secrets.length - mine.length
+    lines.push(
+      `Passwords in the user's keyring (names only): ${mine.map((s) => s.name).join(', ') || 'none for this project'}.${others ? ` ${others} more belong to other projects: \`leftoff secrets\` lists them.` : ''} Use one without it entering the conversation: \`leftoff secret run VAR=<name> -- <command>\`. \`leftoff secret get <name>\` prints it; only when the value itself is needed.`
+    )
   }
   if (servers.length || secrets.length) {
     lines.push('When the user gives a new server or password, save it: `leftoff server add <name> <user@host>` / `leftoff secret set <name>` (the user types the value).')
@@ -239,17 +466,19 @@ function worktreeNote(project: { id: string; name: string }, cwd: string): strin
 
 // The same brief goes to every agent the user runs, so whichever one opens a project picks
 // up where the last one stopped. Each loads the skill its own way.
+const SKILL_FILE: Partial<Record<Agent, string>> = { codex: '~/.codex/skills/leftoff/SKILL.md', agy: '~/.gemini/skills/leftoff/SKILL.md' }
+
 function instructions(agent?: Agent): string {
   const load =
-    agent === 'codex'
-      ? 'read ~/.codex/skills/leftoff/SKILL.md'
+    agent && SKILL_FILE[agent]
+      ? `read ${SKILL_FILE[agent]}`
       : agent
         ? 'invoke it with the Skill tool'
-        : 'invoke it with the Skill tool, or in Codex read ~/.codex/skills/leftoff/SKILL.md'
+        : `invoke it with the Skill tool, or read it: in Codex ${SKILL_FILE.codex}, in Antigravity ${SKILL_FILE.agy}`
   // The user's own rules (what's shown to other people, where requests go) live beside the data.
   const local = join(DATA_DIR, 'local.md')
   const own = existsSync(local) ? ` Then read ${tidyPath(local)}: the user's own rules, which win over the skill's.` : ''
-  return `Left Off tracks this project and is how the user's agents (Claude, Codex, Kimi) hand work to each other. Before your first reply, load the leftoff skill: ${load}.${own} The brief below is where the last session left off, whichever agent ran it: continue from it instead of re-exploring. Close a task the moment it's finished (\`leftoff done <id>\`), move it as its state changes, and keep its note and next step current, so the next agent can pick up from you the same way.`
+  return `Left Off tracks this project and is how the user's agents (Claude, Codex, Kimi, Antigravity) hand work to each other. Before your first reply, load the leftoff skill: ${load}.${own} The brief below is where the last session left off, whichever agent ran it: continue from it instead of re-exploring. Close a task the moment it's finished (\`leftoff done <id>\`), move it as its state changes, and keep its note and next step current, so the next agent can pick up from you the same way.`
 }
 
 function sessionStartHook(): void {
@@ -263,9 +492,18 @@ function sessionStartHook(): void {
   const cwd = input.cwd || process.cwd()
   const who = detectAgent()
   const self: Who = { agent: who.agent, sessionId: input.session_id || who.sessionId }
-  const project = findCustom(undefined, self.sessionId) ?? resolveProject(cwd)
-  const data = readData()
-  const access = accessNote(data)
+  let project: ReturnType<typeof resolveProject>
+  let data: ReturnType<typeof readData>
+  try {
+    data = readData()
+    project = findCustom(undefined, self.sessionId) ?? resolveProject(cwd)
+  } catch (err) {
+    // Better to say so than to start as if nothing had ever been recorded.
+    const problem = `Left Off can't show where the last session left off. ${err instanceof Error ? err.message : String(err)} Tell the user before anything else.`
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: problem }, systemMessage: problem }))
+    return
+  }
+  const access = accessNote(data, project?.id)
   if (!project) {
     if (access) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: access } }))
     return
@@ -340,7 +578,11 @@ async function main(): Promise<void> {
     process.exit(r.status ?? 1)
   }
 
-  const { positional, flags } = parseArgs(rest)
+  if (rest.includes('--help') || rest.includes('-h')) {
+    console.log(USAGE)
+    return
+  }
+  const { positional, flags } = parseArgs(command, rest)
   const who = detectAgent()
   const sessionId = flags.session || who.sessionId
 
@@ -355,6 +597,51 @@ async function main(): Promise<void> {
 
   if (command === 'roots') {
     console.log(roots().join('\n'))
+    return
+  }
+
+  if (command === 'board') {
+    const staleHours = Number.parseFloat(flags['stale-hours']) || 4
+    const board = buildBoard('all' in flags, staleHours)
+    if ('json' in flags) {
+      console.log(JSON.stringify(board, null, 2))
+      return
+    }
+    console.log(
+      `Left Off Board · ${board.summary.projects} projects · ${board.summary.totalOpen} open (${board.summary.doing} doing, ${board.summary.check} check, ${board.summary.waiting} waiting, ${board.summary.flagged} flagged, ${board.summary.overdue} overdue, ${board.summary.staleDoing} stale)`
+    )
+    for (const p of board.projects) {
+      const open = p.tasks.filter((t) => t.status !== 'done')
+      const dirty = p.git?.dirty ? ` · ${p.git.dirty} dirty` : ''
+      console.log(`\n${p.name} (${open.length} open${dirty})`)
+      for (const t of open) {
+        const tags = [t.column, t.kind !== 'work' && t.kind !== 'waiting' && t.kind, t.flagged && 'flagged', t.due && dueLabel(t.due, board.today), t.stale && 'stale'].filter(Boolean)
+        console.log(`  [${t.id}] ${t.title}${tags.length ? ` (${tags.join('; ')})` : ''}`)
+      }
+    }
+    return
+  }
+
+  // Whose move everything is: what the user has to do, and what an agent could pick up, across every project.
+  if (command === 'turn' && (!positional.length || (positional.length === 1 && (TURNS as string[]).includes(positional[0])))) {
+    const board = buildBoard(false, 4)
+    const open = board.projects.flatMap((p) => p.tasks.filter((t) => t.column !== 'doing' && t.kind !== 'idea').map((t) => ({ ...t, projectName: p.name })))
+    const groups = TURNS.filter((w) => !positional[0] || w === positional[0]).map((who) => ({ who, tasks: open.filter((t) => t.turn?.who === who).sort(byTurn) }))
+    const unsaid = open.filter((t) => !t.turn).length
+    if ('json' in flags) {
+      console.log(JSON.stringify({ schemaVersion: 1, generatedAt: board.generatedAt, unsaid, groups }, null, 2))
+      return
+    }
+    for (const g of groups) {
+      if (!g.tasks.length) continue
+      console.log(`${TURN_TITLE[g.who]} (${g.tasks.length})`)
+      for (const t of g.tasks.slice(0, 'all' in flags ? undefined : 10)) {
+        const tags = [t.flagged && 'flagged', t.due && dueLabel(t.due, board.today), minutesLabel(t.turn!.minutes)].filter(Boolean)
+        console.log(`  [${t.id}] ${t.turn!.say}  (${[t.projectName, ...tags].join('; ')})`)
+      }
+      if (!('all' in flags) && g.tasks.length > 10) console.log(`  …and ${g.tasks.length - 10} more (--all)`)
+    }
+    if (unsaid) console.log(`${unsaid} open task${unsaid === 1 ? '' : 's'} where nobody has said whose move it is.`)
     return
   }
 
@@ -448,6 +735,31 @@ async function main(): Promise<void> {
   const show = (): string => brief(project, who)
 
   if (command === 'status' || command === 'ls') {
+    if ('json' in flags) {
+      const d = readData()
+      const now = Date.now()
+      const today = todayYmd(now)
+      const staleHours = Number.parseFloat(flags['stale-hours']) || 4
+      const allThreads = sortThreads(d.threads[project.id] ?? [])
+      const tasks = ('all' in flags ? allThreads : allThreads.filter((t) => t.status !== 'done')).map((t) =>
+        serializeTask(t, project, now, staleHours * 3600_000, today)
+      )
+      console.log(
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            generatedAt: now,
+            project: { id: project.id, name: project.name, custom: project.id.startsWith('custom:') },
+            git: project.id.startsWith('custom:') ? null : gitSummary(project.id),
+            lastSessions: (d.log[project.id] ?? []).slice(0, 5),
+            tasks
+          },
+          null,
+          2
+        )
+      )
+      return
+    }
     if ('all' in flags) {
       // Everything open, one line each, for when the brief's counts aren't enough.
       const d = readData()
@@ -478,7 +790,7 @@ async function main(): Promise<void> {
     agent: who.agent,
     now: Date.now(),
     sessionId: who.sessionId,
-    ...workPlace(project, isDir ? flags.project : undefined)
+    ...(who.agent === 'bot' ? {} : workPlace(project, isDir ? flags.project : undefined))
   }
   const ref = positional.join(' ').trim()
   const opt = (k: string): string | undefined => (k in flags ? flags[k] : undefined)
@@ -493,17 +805,43 @@ async function main(): Promise<void> {
   if (command === 'show') {
     if (!ref) throw new Error('Say which task: leftoff show <task>')
     const t = findThread(readData().threads[project.id] ?? [], ref)
+    if ('json' in flags) {
+      const now = Date.now()
+      const staleHours = Number.parseFloat(flags['stale-hours']) || 4
+      console.log(
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            generatedAt: now,
+            project: { id: project.id, name: project.name, custom: project.id.startsWith('custom:') },
+            task: serializeTask(t, project, now, staleHours * 3600_000, todayYmd(now))
+          },
+          null,
+          2
+        )
+      )
+      return
+    }
     const tags = [
       COLUMNS.find((c) => c.id === columnOf(t))?.title,
       t.priority === 'high' && 'flagged',
       t.due && dueLabel(t.due),
       t.kind && t.kind !== 'work' && t.kind !== 'waiting' && `label ${t.kind}`,
-      t.goal && `goal: ${t.goal}`
+      t.goal && `goal: ${t.goal}`,
+      t.autonomy && `autonomy: ${t.autonomy}`
     ].filter(Boolean)
     const where = whereLabel(t)
     const out = [`[${t.id}] ${t.title}  (${project.name})`, tags.join(' · ')]
-    out.push(`Last touched ${timeAgo(t.updatedAt)} by ${whoLabel(t)}${where ? `, ${where}` : ''}`)
-    if (t.sessionId && t.agent) out.push(`Its session: ${t.agent === 'codex' ? `codex resume ${t.sessionId}` : `${t.agent} --resume ${t.sessionId}`}`)
+    out.push(`Last touched ${timeAgo(t.updatedAt)} by ${lastTouchedBy(t)}${where ? `, ${where}` : ''}`)
+    if (t.sessionId && t.agent) out.push(`Its session: ${resumeArgs(t.agent, t.sessionId).join(' ')}`)
+    const turn = turnOf(t)
+    if (turn) out.push(`${turn.who === 'you' ? "The user's move" : TURN_TITLE[turn.who]}: ${turn.say}${turn.minutes ? ` (${minutesLabel(turn.minutes)})` : ''}`)
+    if (t.links && Object.keys(t.links).length) {
+      const shown = Object.entries(t.links)
+        .filter(([k]) => k !== 'syncHash')
+        .map(([k, v]) => `${k}=${v}`)
+      if (shown.length) out.push(`Links: ${shown.join(' · ')}`)
+    }
     out.push('', 'Note:', t.note || '(none)')
     if (t.next) out.push('', `Next: ${t.next}`)
     if (t.reason) out.push(`Paused: ${t.reason}`)
@@ -523,6 +861,28 @@ async function main(): Promise<void> {
     const all = recentSessions(sessionDirs(project)).filter((s) => s.id !== who.sessionId)
     const log = readData().log[project.id] ?? []
     if ('list' in flags) {
+      if ('json' in flags) {
+        console.log(
+          JSON.stringify(
+            {
+              schemaVersion: 1,
+              project: { id: project.id, name: project.name },
+              sessions: all.slice(0, 15).map((s) => ({
+                id: s.id,
+                agent: s.agent,
+                file: s.file,
+                started: s.started,
+                updated: s.updated,
+                recorded: log.some((e) => e.sessionId === s.id),
+                resumeCommand: resumeCommand(s)
+              }))
+            },
+            null,
+            2
+          )
+        )
+        return
+      }
       if (!all.length) console.log(`No other sessions in ${project.name} in the last two days.`)
       for (const s of all.slice(0, 15)) console.log(`${describeSession(s)}${log.some((e) => e.sessionId === s.id) ? '' : '  [not recorded]'}`)
       return
@@ -531,10 +891,37 @@ async function main(): Promise<void> {
     // Without a choice: the newest one that actually said something.
     const picked = wanted.map((s) => ({ s, tail: sessionTail(s, Number(flags.chars) || 6000) })).find((x) => flags.session || x.tail.said > 0)
     if (!picked) {
+      if ('json' in flags) {
+        console.log(JSON.stringify({ schemaVersion: 1, project: { id: project.id, name: project.name }, session: null }, null, 2))
+        return
+      }
       console.log(`No ${flags.agent && flags.agent in AGENT_NAME ? `${AGENT_NAME[flags.agent as Agent]} ` : 'other '}session with anything to pick up in ${project.name} in the last two days.`)
       return
     }
     const recorded = log.find((e) => e.sessionId === picked.s.id)
+    if ('json' in flags) {
+      console.log(
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            project: { id: project.id, name: project.name },
+            session: {
+              id: picked.s.id,
+              agent: picked.s.agent,
+              file: picked.s.file,
+              started: picked.s.started,
+              updated: picked.s.updated,
+              recorded: recorded ? { at: recorded.at, text: recorded.text } : null,
+              lines: picked.tail.lines,
+              resumeCommand: resumeCommand(picked.s)
+            }
+          },
+          null,
+          2
+        )
+      )
+      return
+    }
     console.log(
       [
         describeSession(picked.s),
@@ -561,6 +948,72 @@ async function main(): Promise<void> {
       d.log[project.id] = recordSession(d.log[project.id] ?? [], ref, ctx).list
     })
     console.log(`Recorded this session in ${project.name}.`)
+    return
+  }
+
+  // External links and orchestrator autonomy metadata.
+  if (command === 'link') {
+    const taskRef = positional.join(' ').trim()
+    if (!taskRef) throw new Error('Say which task: leftoff link <task> [--linear ..] [--discord ..] [--obsidian ..] [--pr ..] [--herdr ..]')
+    const flagMap: [string, keyof ExternalLinks][] = [
+      ['linear', 'linearId'],
+      ['linear-key', 'linearIdentifier'],
+      ['discord', 'discordThreadId'],
+      ['obsidian', 'obsidianNote'],
+      ['pr', 'prUrl'],
+      ['herdr', 'herdrTerminal'],
+      ['sync-hash', 'syncHash']
+    ]
+    const links: Partial<Record<keyof ExternalLinks, string | null>> = {}
+    for (const [f, key] of flagMap) {
+      if (f in flags) links[key] = flags[f] === 'none' || flags[f] === '' ? null : flags[f]
+    }
+    if (!Object.keys(links).length) throw new Error('Pass at least one link flag (--linear, --linear-key, --discord, --obsidian, --pr, --herdr, --sync-hash)')
+    const updated = updateData((d) => {
+      const list = d.threads[project.id] ?? []
+      const t = findThread(list, taskRef)
+      const res = applyThreadAction(list, { type: 'link', id: t.id, links }, ctx)
+      d.threads[project.id] = res.list
+      return res.thread
+    })
+    if ('json' in flags) console.log(JSON.stringify({ schemaVersion: 1, task: serializeTask(updated, project, Date.now(), 4 * 3600_000, todayYmd()) }, null, 2))
+    else console.log(`Linked [${updated.id}] ${updated.title} (${project.name})`)
+    return
+  }
+
+  if (command === 'autonomy') {
+    const [taskRef, rawVal] = positional
+    if (!taskRef || !rawVal) throw new Error('Usage: leftoff autonomy <task> human|auto-plan|auto-run|none')
+    const val = rawVal === 'none' ? null : (rawVal as Autonomy)
+    if (val !== null && !(AUTONOMIES as string[]).includes(val)) throw new Error('Autonomy must be human, auto-plan, auto-run, or none')
+    const updated = updateData((d) => {
+      const list = d.threads[project.id] ?? []
+      const t = findThread(list, taskRef)
+      const res = applyThreadAction(list, { type: 'autonomy', id: t.id, autonomy: val }, ctx)
+      d.threads[project.id] = res.list
+      return res.thread
+    })
+    if ('json' in flags) console.log(JSON.stringify({ schemaVersion: 1, task: serializeTask(updated, project, Date.now(), 4 * 3600_000, todayYmd()) }, null, 2))
+    else console.log(`Autonomy ${val ?? 'cleared'}: [${updated.id}] ${updated.title} (${project.name})`)
+    return
+  }
+
+  if (command === 'turn') {
+    const [taskRef, who, ...rest] = positional
+    const say = rest.join(' ').trim()
+    if (!who || (who !== 'none' && (!(TURNS as string[]).includes(who) || !say)))
+      throw new Error('Usage: leftoff turn <task> you|agent|other|later "<one plain line: what has to happen>" [--minutes N]   (or none)')
+    const minutes = opt('minutes') === undefined ? undefined : Number(opt('minutes'))
+    if (minutes !== undefined && !(minutes > 0)) throw new Error('--minutes is a number, so nothing was changed.')
+    const updated = updateData((d) => {
+      const list = d.threads[project.id] ?? []
+      const t = findThread(list, taskRef)
+      const res = applyThreadAction(list, { type: 'turn', id: t.id, turn: who === 'none' ? null : { who: who as TurnWho, say, minutes } }, ctx)
+      d.threads[project.id] = res.list
+      return res.thread
+    })
+    if ('json' in flags) console.log(JSON.stringify({ schemaVersion: 1, task: serializeTask(updated, project, Date.now(), 4 * 3600_000, todayYmd()) }, null, 2))
+    else console.log(`${who === 'none' ? 'Cleared' : TURN_TITLE[who as TurnWho]}: [${updated.id}] ${updated.turn?.say ?? updated.title} (${project.name})`)
     return
   }
 
@@ -616,6 +1069,12 @@ async function main(): Promise<void> {
       return findThread(list, ref).id
     }
     let next: string | undefined
+    let plan: { kind?: Kind; due?: string | null } | undefined
+    if (opt('label') !== undefined || opt('due') !== undefined) {
+      const kind = opt('label')
+      if (kind !== undefined && !(KINDS as string[]).includes(kind)) throw new Error('Label as work, waiting, check or idea')
+      plan = { ...(kind ? { kind: kind as Kind } : {}), ...(opt('due') ? { due: opt('due') === 'none' ? null : opt('due') } : {}) }
+    }
     let action: ThreadAction
     let verb: string
     switch (command) {
@@ -624,18 +1083,21 @@ async function main(): Promise<void> {
         if (!ref) throw new Error('Give the task a title: leftoff task "<title>"')
         // Adding puts it on the list; only start/resume mark a task as the current one.
         action = { type: 'add', title: ref, note: opt('note'), status: 'paused', priority: priority() }
+        next = opt('next')
         verb = 'Added task'
         break
       case 'start':
       case 'new':
         if (!ref) throw new Error('Give the task a title: leftoff start "<title>"')
         // Into Doing beside whatever is already there: another chat's task stays where it is.
-        action = { type: 'add', title: ref, note: opt('note'), status: 'active', alongside: true }
+        action = { type: 'add', title: ref, note: opt('note'), status: 'active', alongside: true, priority: priority() }
         next = opt('next')
         verb = 'Started'
         break
       case 'update':
       case 'note':
+        // An empty note is a variable that came out empty, not a wish to erase it.
+        if (opt('note') !== undefined && !opt('note')!.trim()) throw new Error('The new note is empty, so nothing was changed.')
         action = { type: 'update', id: target(false), title: opt('title'), note: opt('note'), next: opt('next'), priority: priority() }
         verb = 'Updated'
         break
@@ -659,6 +1121,7 @@ async function main(): Promise<void> {
     }
     let { list: after, thread } = applyThreadAction(list, action, ctx)
     if (next) ({ list: after, thread } = applyThreadAction(after, { type: 'update', id: thread.id, next }, ctx))
+    if (plan) ({ list: after, thread } = applyThreadAction(after, { type: 'plan', id: thread.id, ...plan }, ctx))
     d.threads[project.id] = after
     return `${verb}: [${thread.id}] ${thread.title} (${project.name})`
   })

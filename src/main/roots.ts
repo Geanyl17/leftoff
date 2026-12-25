@@ -4,7 +4,7 @@ import { homedir } from 'os'
 
 // Where people usually keep their projects. On first run, the ones that exist and hold at
 // least one git repo become the project folders; otherwise the app asks.
-const CANDIDATES = ['code', 'Code', 'projects', 'Projects', 'dev', 'src', 'repos', 'git', 'workspace', 'Developer', 'codingprojects', 'work']
+const CANDIDATES = ['code', 'Code', 'projects', 'Projects', 'dev', 'src', 'repos', 'git', 'workspace', 'Developer', 'work']
 
 function holdsRepos(dir: string): boolean {
   try {

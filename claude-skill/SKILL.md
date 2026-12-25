@@ -1,116 +1,89 @@
 ---
 name: leftoff
-description: Records session progress into Left Off (the user's dashboard of every project's last session and open tasks), hands work between the user's coding agents, and reaches the user's saved servers and passwords. Use this whenever a task gets finished, shipped, started, blocked or given a deadline; when picking up work another agent or chat left behind, or handing work to one; when the user is wrapping up, stepping away, switching projects or changing direction mid-conversation; when they need one of their servers or passwords ("ssh into the prod box"); or when they say "log this", "save progress", "update left off", "what was I doing", "what's still pending". Also use it before ending any session where real work got done, even if the user didn't ask.
+description: Records session progress into Left Off (the user's dashboard of every project's last session and open tasks), says whose move each task is, hands work between the user's coding agents, and reaches the user's saved servers and passwords. Use this whenever a task gets finished, shipped, started, blocked or given a deadline; when picking up work another agent or chat left behind, or handing work to one; when the user is wrapping up, stepping away, switching projects or changing direction mid-conversation; when they need one of their servers or passwords ("ssh into the prod box"); or when they say "log this", "save progress", "update left off", "what was I doing", "what's still pending", "what needs me". Also use it before ending any session where real work got done, even if the user didn't ask.
 ---
 
 # Left Off
 
-Left Off is where the user keeps track of every project: what got done last session, and every open task. It is also how the user's coding agents (Claude Code, Codex, Kimi) hand work to each other: whichever one opens a project gets the same brief and continues from it. The user reads it to find their place, and may show it to other people. Keep it true, current, and plain enough for someone who wasn't in the session.
+Left Off is how the user keeps their place across all their projects, and how their coding agents (Claude, Codex, Kimi, Antigravity) hand work to each other. They read it in passing, often on a phone, and may show it to other people. Keep it true, current and plain.
 
-Everything goes through the `leftoff` command. It only writes Left Off's own data, so run it without asking.
+Everything goes through the `leftoff` command (`leftoff help` lists it all). It only writes Left Off's own data, so run it without asking.
 
-**The user's own rules.** If `~/.config/leftoff/local.md` exists, read it now. It holds what is specific to this user: which projects other people can see, where requests get filed, naming rules. Where it disagrees with this file, it wins.
+**The user's own rules win over this file.** If `~/.config/leftoff/local.md` exists, read it now: which projects other people can see, where requests get filed, how to name things.
 
-## Which project
+## Starting
 
-`leftoff` records into the project whose folder you are in, and a task id belongs to one project. **Record under the project the work was for.**
+The brief in your context (or `leftoff status`) says what was done last, by which agent, on which branch and in which folder, and what is open. Continue from it instead of exploring again.
 
-- **Git worktrees record into their main project on their own.** A plain copy or a separate clone is not a worktree.
-- **Working on one project from another folder** (a notes or ops folder, a sibling repo)? Add `--project <folder name>` to every command, or the work lands under the wrong project.
-- The brief covers only the folder's own project. `leftoff status --project <name>` shows another one.
+- **A task you didn't start:** `leftoff show <id>` has the whole note, the next step, the folder and the history. Work in that folder and branch.
+- **"Not recorded: a … session stopped …":** that agent was cut off. `leftoff tail` shows how it ended; then look at `git status` and `git log`.
+- Say in one line what you are picking up, and carry on. Don't ask the user to explain it again.
 
-## The model
+## While you work
 
-Every open task sits in one of four columns:
+Write things down when they happen. Any session can be cut off without warning, and what isn't recorded is lost.
 
-| Column | Means | Command |
-|---|---|---|
-| To do | committed, and nobody is on it right now | `leftoff move <task> todo` |
-| Doing | someone is working on it now: you, another chat, or a worker you handed it to | `leftoff move <task> doing` (or `leftoff start "<new title>"`) |
-| Waiting | the next step belongs to someone other than the user and their agents: a client, a boss, a coworker, a vendor | `leftoff move <task> waiting` |
-| Done | finished the way the user would say it | `leftoff done <task>` |
+| When | Do |
+|---|---|
+| You start something that has no task | `leftoff start "<title>"` (a small fix in passing needs none) |
+| You pick up an open task | `leftoff move <id> doing` |
+| A real step is done: a commit, a passing check, a decision | `leftoff update <id> --note "<where it stands now>" --next "<one concrete action>"` |
+| It is finished, or you can see that it already is | `leftoff done <id>` |
+| You stop before it is finished | `leftoff move <id> todo`, then say whose move it is |
+| Someone outside has to act: a client, a boss, a vendor | `leftoff move <id> waiting`, then say whose move it is |
+| Work is left behind, or the user passes over a fix you suggested | `leftoff task "<title>" --note "<where it stands>"`, with `--label idea` for a mere suggestion |
 
-On top of that:
+- **Done means done the way the user would say it.** If it has to ship, it is done when it is live and you have checked it, not when the code is written, merged or reported by a worker.
+- **Always give the id** (`q04t` for `[q04t]`). Without one, a command acts on whatever is in Doing, which may be another chat's.
+- **`--note` replaces the whole note.** Read it first (`leftoff show`), then write it back with the newest state on top.
+- **Run `leftoff` from the folder the work is in.** That records the branch and worktree, which is how the next agent finds the code. Uncommitted work goes in the note: which files, and whether it runs.
 
-- `leftoff flag <task>` / `unflag`: marks it important. Priority is a flag, not a column. Flag what the user or a requester called important or urgent, not your own follow-ups.
-- `leftoff due <task> <YYYY-MM-DD|none>`: a deadline. Only record dates the user or a requester actually gave; never invent one.
-- `leftoff label <task> check|idea|work`: `check` means built but the user needs to look at it or give a go-ahead. `idea` is a suggestion nobody committed to; it stays out of the brief's lists.
-- `leftoff goal <task> "<goal title>"`: files it under a goal (an outcome with a date).
+## Whose move it is
 
-`<task>` is the id in brackets from the brief, like `[q04t]`. **Always give the id.** Without one, `leftoff done` and `leftoff update` act on the task in Doing, which may be another chat's.
+Every task you leave open needs one plain line saying who moves next and what they do. The user's list is made of these lines, and often they read nothing else:
 
-**Waiting is never for the user.** When the next step is the user's own (look at it, approve a deploy, hand over a list), tell them in the conversation, label the task `check`, and open the note with what they need to decide.
+`leftoff turn <id> you "Open the pricing page on your phone and check that the table scrolls" --minutes 2`
 
-## What gets a task
+- **`you` is the user, and only for what nobody else can do:** a decision, trying it signed in or on a device, paying, sending something in their name, a go-ahead they keep for themselves. First do all the rest yourself: run the tests, open the page, read the log, write the message they only have to send. Never hand over "check that it works" when you can check it.
+- **`agent` is any coding agent, starting cold.** Give the result, not the method: "Show the service a lead asked for in the new inquiry email". For something to look at, give the page and the words: "Open https://example.com/pricing and see that it says Billed yearly".
+- **`other` is someone outside.** Name them and what you need.
+- **`later` waits for a date or another task.** Say which.
 
-- **A task is a deliverable the user would recognise:** a feature, a fix, a report, a setup, a decision.
-- **Steps, checks and chores are not tasks:** "deploy it", "retry the deploy", "merge main first", "confirm the page loads", "fix the failing test". They go in the note of the deliverable they belong to, or in the session summary. One task per deliverable.
-- **Starting a deliverable that has no task yet?** Add it and put it in Doing (`leftoff start "<title>"`), even if you expect to finish this session. If the session is cut off, that task is what the next one picks up. A small fix done in passing needs no task; `leftoff did` covers it.
-- **Look before you add.** `leftoff status --all` lists every open task. If one already covers the work, update it instead of adding a second.
+One action, starting with a verb, saying where. For a decision, give the choice and what you would pick: "Say if the trial is 7 or 14 days (I'd take 14)". No ids, PR numbers, branch or file names, and no word only a developer knows. When it is the user's move, tell them in the conversation too. `leftoff turn` lists whose move everything is, across all projects.
 
 ## Writing a task
 
-- **Title: one plain line saying the outcome**, e.g. "Let customers download their invoices", not "PR #8 + INVOICE_WEBHOOK_SECRET". For work nobody outside will notice, say what it protects or speeds up: "Keep the database from filling the server", not "Trim dead rows".
-- **Not in a title:** passwords, hosts or IPs, security holes, PR numbers, commit ids, branch names. Those go in the note.
-- **Note: open with one plain sentence on where it stands**, because the brief shows only the first 300 characters. Then who asked and who it waits on, then the technical detail (PRs, commits, files).
-- **`--note` replaces the whole note.** To keep what is there, read it first with `leftoff show <id>`, then write back the full current note with the newest state on top, not a dated line appended at the bottom.
-- **`--next "<the single next step>"`** (on `leftoff update`) shows under the note in the brief. Change it when the next step changes.
-- **Done means done the way the user would say it.** If it has to ship, it's done when it's deployed and checked, not when the code is written, the PR is merged or a worker reports back. Until then it's Doing, or To do labelled `check` while it waits for the user's review or go-ahead.
-- **Done or drop?** `leftoff done` says something was delivered. A task that turned out moot, or duplicates another, gets `leftoff drop <id>` after anything worth keeping is moved into the surviving task's note. If you can't tell whether the user still wants it, ask.
+- **One task per result the user would recognise:** a feature, a fix, a report, a decision. "Deploy it", "retry" and "confirm the page loads" are steps; they go in the note of the task they belong to.
+- **Look first:** `leftoff status --all` lists every open task. Update the one that covers it instead of adding a second.
+- **Title: the outcome in one plain line.** "Let customers download their invoices", not "PR #8 + INVOICE_WEBHOOK_SECRET". Hosts, security holes, PR numbers, commits and branches go in the note. Passwords go nowhere.
+- **Note: first one plain sentence on where it stands,** then who asked, then the technical detail.
+- **`leftoff drop <id>`** removes a task that turned out moot or double. Move anything worth keeping into the other one's note first. If you can't tell whether it is still wanted, ask.
 
-## At the start
+Columns: **To do** (nobody is on it), **Doing** (someone is on it right now), **Waiting** (someone outside has to act, never the user), **Done**. On top of those:
 
-A hook puts a brief in context: the last session, then **Doing**, **Up next** (flagged, due within a week, or to check), **Waiting**, and a count of the rest. If there is no brief, run `leftoff status`. Read it; don't re-explore what it already tells you.
-
-## Picking up from another agent
-
-The user moves between agents and chats, often because one ran out of usage mid-task. The brief is the handoff, so start from it:
-
-- **Each session line and each Doing task says which agent it was and where the work is** (branch, and the worktree folder when there is one). Go to that folder and branch; don't start the work again somewhere else.
-- **`leftoff show <id>`** prints one task in full: the whole note, the next step, where the work is, its history, and the command that reopens the session that last touched it. Read it before continuing a task you didn't start.
-- **"Not recorded: a … session stopped …"** in the brief means the last agent was cut off before it wrote anything down. Run `leftoff tail` to read how that session ended (its last messages and commands, from its own transcript), then check the working tree (`git status`, `git log`) before you continue. `leftoff tail --agent claude|codex|kimi` picks one agent; `leftoff tail --list` lists the recent sessions.
-- **Then say in one or two lines what you are picking up and from whom**, and carry on. Don't ask the user to re-explain what the brief, the task and the tail already say.
-
-## Leaving it ready for the next agent
-
-Any session can be the last one before a switch, and it rarely gets a warning. So keep the task itself current while you work, not only at the end:
-
-- **Run `leftoff` from the folder the work is in.** That records the branch and worktree on the task, which is how the next agent finds the code.
-- **After each real step** (a commit, a passing check, a decision), update the task: `leftoff update <id> --note "<where it stands now>" --next "<the single next step>"`. Put uncommitted work in the note too: which files, and whether it runs.
-- **`--next` is one concrete action** another agent could do cold: "Run tests/test_billing.py and fix the two rounding failures", not "continue".
-
-## While you work: record as it happens, not at the end
-
-The end of a session is often never reached, and a stale board is worse than none.
-
-- **Finished something on the list? Close it now:** `leftoff done <id>`. Shipped, fixed, decided, answered all count. The same goes for a task you can *see* is already done (deployed, live, file exists) even if another session did it.
-- **Picked something up?** `leftoff move <id> doing`.
-- **Stopped before it was finished?** `leftoff move <id> todo`, with a note on where it stands. Doing means someone is on it now.
-- **Blocked on someone outside?** `leftoff move <id> waiting`, with a note that opens with who and what is needed. `leftoff move <id> doing` (or `todo`) takes it back out when the answer arrives.
-- **Left something unfinished, or the user moves on from a fix you suggested?** Record it at that moment: `leftoff task "<title>" --note "<where it stands, next step>"`. Label a mere suggestion `idea`.
+- `leftoff label <id> check`: built, and only needs a look or a yes. `idea`: nobody committed to it.
+- `leftoff flag <id>`: the user or a requester called it important. Not for your own follow-ups.
+- `leftoff due <id> <YYYY-MM-DD>`: a date they gave. Never invent one.
+- `leftoff goal <id> "<goal>"`: files it under a goal.
+- `leftoff autonomy <id> human`: keeps background agents off it (payments, customer data, a judgement call).
 
 ## Several agents at once
 
-The user may have several chats and delegated workers on one project at the same time. The brief says who else is working there right now.
+- Only touch tasks you worked on or checked. A task in Doing that you don't know is probably another chat's.
+- Handing a task to a worker: move it to Doing and note who has it. Its "ready for review" is not Done; you review, then record.
+- **If you are the worker,** started by another agent or a bot for one task: leave the board alone, don't run `leftoff did`, and report back.
 
-- **Only touch tasks your session worked on or checked.** A task in Doing that you don't recognise is probably another chat's; leave it unless the user hands it to you.
-- **Handing a task to a worker:** move it to Doing and note who has it.
-- **A worker's "ready for review" is not Done.** The task stays in Doing while you review. Accepted but not yet shipped is still not Done.
-- **If you are the worker:** leave the board alone. Don't close or move the task you were given, and don't run `leftoff did`; report to the coordinator, who records it after review.
+## Before you stop
 
-## Before the session ends
-
-1. `leftoff did "<1-3 sentences, past tense>"`, once for each project you did work for (`--project`). Lead with what changed and whether it is live, on staging or waiting for review. Then what's half-done and the next step. What the user needs to find it again (PR, commit, branch) goes last. Leave out how the work was run (which agent, how many tests).
-   Running it again in the same session replaces that session's entry, so update it as the work moves rather than saving it for the end.
-2. Go through the open tasks you touched once more and close or move whatever changed. Nothing you worked on stays in Doing unless someone is still on it. Anything you added this session that is still open gets a note saying where it stands and the next step.
+1. `leftoff did "<1-3 sentences, past tense>"`, once per project you worked on. Start with what changed and whether it is live, then what is half-done; PRs and branches last. Leave out how you worked. Running it again in the same session replaces the entry, so do it as you go.
+2. Go over the tasks you touched: close or move what changed, leave nothing in Doing that nobody is on, and check that each open one says whose move it is.
 3. Tell the user in one line what you recorded.
 
-## Projects without a folder
+## Which project
 
-If `leftoff` says the current folder isn't a project, link the session: `leftoff project "<name>"` (an existing project's name if one fits). When its repo gets cloned or created, put it in the projects folder (`leftoff roots`) and run `leftoff bind <folder>`.
+`leftoff` records into the project of the folder you are in, and git worktrees record into their main project. **Working on one project from another folder?** Add `--project <folder name>` to every command, or it lands in the wrong place. No folder yet: `leftoff project "<name>"` links this session to a project by name, and `leftoff bind <folder>` gives it its folder later (`leftoff roots` says where projects live).
 
 ## Servers and passwords
 
-The brief lists saved servers. Reach them with `leftoff ssh <name> '<command>'`; keys are handled. Save a new one with `leftoff server add <name> <user@host[:port]> [--key <path>]`.
-
-Use a password without it entering the conversation: `leftoff secret run VAR=<name> -- <command>`. `leftoff secret get <name>` prints it, only when the value itself is needed. To save one, `leftoff secret set <name>` reads it from stdin or a hidden prompt. Never put a value on a command line.
+- `leftoff ssh <name> '<command>'` reaches a saved server; address and key are handled. `leftoff server add <name> <user@host[:port]>` saves one.
+- `leftoff secret run VAR=<name> -- <command>` uses a password without it entering the conversation. `leftoff secret get <name>` prints it; only when the value itself is needed. `leftoff secret set <name>` reads a new one from stdin or a hidden prompt. Never put a value on a command line.

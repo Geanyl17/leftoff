@@ -159,7 +159,7 @@ export interface Snapshot {
   errors: string[]
 }
 
-export type OpenTarget = 'code' | 'terminal' | 'folder' | 'github' | 'claude'
+export type OpenTarget = 'code' | 'terminal' | 'folder' | 'github' | 'claude' | 'session'
 
 export function defaultMeta(): ProjectMeta {
   return {

@@ -9,9 +9,13 @@ export type ThreadStatus = 'active' | 'paused' | 'done' // active = ongoing
 export type Actor = 'you' | 'claude'
 // Which coding agent wrote something, when one did. `by` stays what it always was (the app
 // and anything syncing the data file read it); this says which of the user's agents it actually was, so a
-// session started in one can tell what another left behind.
-export type Agent = 'claude' | 'codex' | 'kimi'
-export const AGENT_NAME: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', kimi: 'Kimi' }
+// session started in one can tell what another left behind. `bot` is an orchestrator acting on
+// its own (LEFTOFF_AGENT=bot): it keeps the board tidy but never does the work.
+export type Agent = 'claude' | 'codex' | 'kimi' | 'agy' | 'bot'
+export const AGENT_NAME: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', kimi: 'Kimi', agy: 'Antigravity', bot: 'Bot' }
+/** The command that reopens a session in the agent that ran it. */
+export const resumeArgs = (agent: Agent, id: string): string[] =>
+  agent === 'codex' ? ['codex', 'resume', id] : agent === 'agy' ? ['agy', '--conversation', id] : [agent, '--resume', id]
 /** Who to name for an entry: the agent if one wrote it, else Claude or you. */
 export const whoLabel = (e: { by: Actor; agent?: Agent }): string => (e.agent ? AGENT_NAME[e.agent] : e.by === 'claude' ? 'Claude' : 'you')
 export type Priority = 'high' | 'low'
@@ -20,6 +24,32 @@ export type Priority = 'high' | 'low'
 // A tool that syncs the data file elsewhere (a team board, say) can set it too.
 export type Kind = 'work' | 'waiting' | 'check' | 'idea'
 export const KINDS: Kind[] = ['work', 'waiting', 'check', 'idea']
+export type Autonomy = 'human' | 'auto-plan' | 'auto-run'
+export const AUTONOMIES: Autonomy[] = ['human', 'auto-plan', 'auto-run']
+
+// Whose move it is, said in one plain line that can be acted on without opening the note: "Open the pricing page on
+// your phone and check that the table scrolls". `you` is the user, `agent` any of their coding agents, `other` someone
+// else, `later` a date or another task that has to come first.
+export type TurnWho = 'you' | 'agent' | 'other' | 'later'
+export const TURNS: TurnWho[] = ['you', 'agent', 'other', 'later']
+export const TURN_TITLE: Record<TurnWho, string> = { you: 'Your move', agent: 'An agent can take it', other: 'Waiting on someone else', later: 'Not yet' }
+export interface Turn {
+  who: TurnWho
+  say: string
+  minutes?: number // how long it takes whoever does it
+  at: number
+  agent?: Agent // who said so; unset when you did
+}
+
+export interface ExternalLinks {
+  linearId?: string
+  linearIdentifier?: string
+  discordThreadId?: string
+  obsidianNote?: string
+  prUrl?: string
+  herdrTerminal?: string
+  syncHash?: string
+}
 
 export interface ThreadEvent {
   at: number
@@ -49,6 +79,10 @@ export interface Thread {
   kind?: Kind
   goal?: string // the goal's title
   planAt?: number
+  // Agent-native orchestration metadata (optional; safe for older readers).
+  autonomy?: Autonomy
+  links?: ExternalLinks
+  turn?: Turn
 }
 
 export interface ThreadCtx {
@@ -72,6 +106,12 @@ export type ThreadAction =
   | { type: 'delete'; id: string }
   // Due date, label and goal. null clears a field; absent leaves it.
   | { type: 'plan'; id: string; due?: string | null; kind?: Kind; goal?: string | null }
+  // External refs (Linear, Discord thread, Obsidian note, PR, Herdr terminal, sync hash).
+  | { type: 'link'; id: string; links: Partial<Record<keyof ExternalLinks, string | null>> }
+  // How much autonomy background orchestrators have on this task.
+  | { type: 'autonomy'; id: string; autonomy: Autonomy | null }
+  // Whose move it is. null clears it.
+  | { type: 'turn'; id: string; turn: { who: TurnWho; say: string; minutes?: number } | null }
 
 const HISTORY_CAP = 30
 const DONE_CAP = 20
@@ -87,15 +127,35 @@ function log(t: Thread, ctx: ThreadCtx, text: string): void {
   t.history = [{ at: ctx.now, by: ctx.by, ...(ctx.agent ? { agent: ctx.agent } : {}), text }, ...t.history].slice(0, HISTORY_CAP)
 }
 
-function touch(t: Thread, ctx: ThreadCtx): void {
+/** When anything about it last changed, including a line from the bot (which isn't work on it). */
+export const changedAt = (t: Thread): number => Math.max(t.updatedAt, t.history[0]?.at ?? 0)
+
+/** Who made the last change that counts as work: the bot when it moved the task, else whoever is recorded on it. */
+export const lastTouchedBy = (t: Thread): string => whoLabel(t.history[0]?.agent === 'bot' && t.history[0].at === t.updatedAt ? t.history[0] : t)
+
+// `noteOnly`: nothing moved. From the bot that isn't work, so the task keeps its age.
+function touch(t: Thread, ctx: ThreadCtx, noteOnly = false): void {
+  if (ctx.agent === 'bot') {
+    // Who worked on it, in which session, branch and folder is how the next agent picks it up. The bot leaves that alone.
+    if (!noteOnly) t.updatedAt = ctx.now
+    return
+  }
   t.updatedAt = ctx.now
   t.by = ctx.by
   if (ctx.agent) t.agent = ctx.agent
   else delete t.agent
-  if (ctx.branch) t.branch = ctx.branch
+  // Run from another folder (`dir` unset), the branch is only what the project's own folder is on, not where this work is.
+  if (ctx.branch && (ctx.dir !== undefined || !t.branch)) t.branch = ctx.branch
   if (ctx.sessionId) t.sessionId = ctx.sessionId
   if (ctx.dir) t.dir = ctx.dir
   else if (ctx.dir === '') delete t.dir
+}
+
+// What it says is about the task as it was. A change to the task takes it away, except in the minutes after it was set:
+// the same session often writes the note right after.
+const TURN_SETTLES = 10 * 60_000
+function turnOver(t: Thread, ctx: ThreadCtx): void {
+  if (t.turn && (t.status === 'done' || ctx.now - t.turn.at > TURN_SETTLES)) delete t.turn
 }
 
 function parkActive(list: Thread[], ctx: ThreadCtx, reason: string): void {
@@ -146,14 +206,18 @@ export function applyThreadAction(input: Thread[], action: ThreadAction, ctx: Th
     case 'update': {
       const t = byId(action.id) ?? active()
       if (!t) throw new Error('No active thread to update. Start one with `leftoff start "<title>"`')
+      const before = [t.title, t.note, t.next].join('\n')
       if (action.title?.trim()) t.title = action.title.trim()
       if (action.note !== undefined && action.note.trim() !== t.note) {
+        // The bot rewording its last line is not a new event, and must not push an agent's notes out of the history.
+        if (ctx.agent === 'bot' && t.history[0]?.agent === 'bot' && t.history[0].text === t.note) t.history = t.history.slice(1)
         t.note = action.note.trim()
         if (t.note) log(t, ctx, t.note)
       }
       if (action.next !== undefined) t.next = action.next.trim()
       if (action.priority) t.priority = action.priority
-      touch(t, ctx)
+      if (ctx.agent !== 'bot' && [t.title, t.note, t.next].join('\n') !== before) turnOver(t, ctx)
+      touch(t, ctx, true)
       thread = t
       break
     }
@@ -162,6 +226,7 @@ export function applyThreadAction(input: Thread[], action: ThreadAction, ctx: Th
       t.status = action.status
       if (action.priority) t.priority = action.priority
       t.reason = ''
+      turnOver(t, ctx)
       touch(t, ctx)
       const where = action.status === 'done' ? 'Done' : action.status === 'active' ? 'Ongoing' : `${t.priority === 'high' ? 'High' : 'Low'} priority`
       log(t, ctx, `Moved to ${where}`)
@@ -198,6 +263,7 @@ export function applyThreadAction(input: Thread[], action: ThreadAction, ctx: Th
       if (action.note?.trim()) t.note = action.note.trim()
       t.status = 'done'
       t.reason = ''
+      turnOver(t, ctx)
       touch(t, ctx)
       log(t, ctx, action.note?.trim() ? `Done: ${action.note.trim()}` : 'Done')
       thread = t
@@ -213,6 +279,7 @@ export function applyThreadAction(input: Thread[], action: ThreadAction, ctx: Th
       }
       if (action.kind !== undefined && action.kind !== (t.kind ?? 'work')) {
         t.kind = action.kind
+        turnOver(t, ctx)
         said.push(`Marked ${action.kind === 'check' ? 'to check' : action.kind}`)
       }
       if (action.goal !== undefined && (action.goal || undefined) !== t.goal) {
@@ -224,6 +291,56 @@ export function applyThreadAction(input: Thread[], action: ThreadAction, ctx: Th
         t.updatedAt = ctx.now
         log(t, ctx, said.join('; '))
       }
+      thread = t
+      break
+    }
+    case 'link': {
+      const t = byId(action.id)!
+      const nextLinks: ExternalLinks = { ...(t.links ?? {}) }
+      const changed: string[] = []
+      for (const [k, raw] of Object.entries(action.links) as [keyof ExternalLinks, string | null | undefined][]) {
+        if (raw === undefined) continue
+        const val = raw === null ? undefined : raw.trim() || undefined
+        if (nextLinks[k] !== val) {
+          if (val === undefined) delete nextLinks[k]
+          else nextLinks[k] = val
+          if (k !== 'syncHash') changed.push(val ? `${k}=${val}` : `cleared ${k}`)
+        }
+      }
+      if (Object.keys(nextLinks).length) t.links = nextLinks
+      else delete t.links
+      if (changed.length) {
+        t.planAt = ctx.now
+        t.updatedAt = ctx.now
+        log(t, ctx, `Linked: ${changed.join(', ')}`)
+      }
+      thread = t
+      break
+    }
+    case 'autonomy': {
+      const t = byId(action.id)!
+      const val = action.autonomy || undefined
+      if (t.autonomy !== val) {
+        if (val) t.autonomy = val
+        else delete t.autonomy
+        t.planAt = ctx.now
+        t.updatedAt = ctx.now
+        log(t, ctx, val ? `Autonomy: ${val}` : 'Autonomy cleared')
+      }
+      thread = t
+      break
+    }
+    case 'turn': {
+      const t = byId(action.id)!
+      if (action.turn === null) delete t.turn
+      else {
+        const say = action.turn.say.replace(/\s+/g, ' ').trim()
+        if (!say) throw new Error('Say in one plain line what has to happen')
+        if (t.status === 'done') throw new Error(`[${t.id}] is done, so it's nobody's move`)
+        const minutes = Math.round(action.turn.minutes ?? 0)
+        t.turn = { who: action.turn.who, say: say.slice(0, 200), ...(minutes > 0 ? { minutes } : {}), at: ctx.now, ...(ctx.agent ? { agent: ctx.agent } : {}) }
+      }
+      // It describes the task without changing it: its age, its history and who worked on it stay as they were.
       thread = t
       break
     }
@@ -283,6 +400,30 @@ export function byUrgency(a: Thread, b: Thread): number {
     b.updatedAt - a.updatedAt
   )
 }
+
+/** The order to do them in: late or due within a week, then flagged, then the quickest. */
+export function byTurn(a: Pressing, b: Pressing): number {
+  const week = todayYmd(Date.now() + 7 * 86_400_000)
+  const pressing = (t: Pressing): string => (t.due && t.due <= week ? t.due : '9999')
+  return (
+    pressing(a).localeCompare(pressing(b)) ||
+    Number(b.priority === 'high') - Number(a.priority === 'high') ||
+    (a.turn?.minutes ?? 999) - (b.turn?.minutes ?? 999) ||
+    b.updatedAt - a.updatedAt
+  )
+}
+
+interface Pressing {
+  due?: string | null
+  priority?: string
+  turn?: Turn | null
+  updatedAt: number
+}
+
+/** Whose move an open task is, when someone said so. */
+export const turnOf = (t: Thread): Turn | undefined => (isOpen(t) && t.status !== 'active' ? t.turn : undefined)
+
+export const minutesLabel = (n?: number): string => (!n ? '' : n < 60 ? `${n} min` : n < 90 ? '1 hour' : `${Math.round(n / 60)} hours`)
 
 /** Today in the user's time zone, as YYYY-MM-DD. */
 export function todayYmd(now = Date.now()): string {
@@ -403,11 +544,13 @@ export function describeProject(project: string, threads: Thread[], log: LogEntr
     lines.push(`  [${t.id}] ${t.title}${flags.length ? `  (${flags.join('; ')})` : ''}`)
     if (withNote && t.note) lines.push(`    ${t.note.length > 300 ? `${t.note.slice(0, 300)}… (rest: \`leftoff show ${t.id}\`)` : t.note}`)
     if (withNote && t.next) lines.push(`    Next: ${t.next}`)
+    const turn = turnOf(t)
+    if (withNote && turn) lines.push(`    ${turn.who === 'you' ? "The user's move" : TURN_TITLE[turn.who]}: ${turn.say}`)
     // For work in progress: who has it and where, so a session started in another agent
     // (or another chat) knows whether it's theirs to continue and which folder to open.
     if (withNote && t.status === 'active') {
       const where = whereLabel(t)
-      lines.push(`    Last touched ${timeAgo(t.updatedAt, now)} by ${whoLabel(t)}${where ? `, ${where}` : ''}`)
+      lines.push(`    Last touched ${timeAgo(t.updatedAt, now)} by ${lastTouchedBy(t)}${where ? `, ${where}` : ''}`)
     }
   }
   const doing = open.filter((t) => t.status === 'active' && t.kind !== 'waiting').sort(byUrgency)
