@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, LayoutGrid, Plus, RefreshCw, Rows3, Search, Settings as SettingsIcon, Sparkles, SquareKanban, X } from 'lucide-react'
 import type { ChatState, Snapshot } from '@shared/types'
 import { timeAgo } from '@shared/time'
+import { changedAt } from '@shared/threads'
 import { buildViews } from './lib/view'
 import { Project } from './components/Project'
 import { Settings } from './components/Settings'
 import { Chat } from './components/Chat'
 import { Logo } from './components/Logo'
 import { Board } from './components/Board'
+import { Today } from './components/Today'
 import { NewProject } from './components/NewProject'
 import { Vault } from './components/Vault'
 import type { ProjectView } from './lib/view'
@@ -109,7 +111,7 @@ export default function App() {
     const sig = new Map(
       views.map((v) => [
         v.id,
-        [v.log[0]?.at ?? 0, ...v.tasks.map((t) => `${t.id}:${t.updatedAt}:${t.status}`), v.done.length, v.dirty, v.ahead, v.p.repos[0]?.commits[0]?.hash ?? ''].join('|')
+        [v.log[0]?.at ?? 0, ...v.tasks.map((t) => `${t.id}:${changedAt(t)}:${t.status}`), v.done.length, v.dirty, v.ahead, v.p.repos[0]?.commits[0]?.hash ?? ''].join('|')
       ])
     )
     const prev = lastSig.current
@@ -246,6 +248,15 @@ export default function App() {
               </span>
             </nav>
 
+            <Today
+              views={visible}
+              onPick={(id) => {
+                setExpanded((x) => new Set(x).add(id))
+                setFocus(id)
+                setTimeout(() => setFocus(null), 2000)
+                if (view === 'board') switchView('list')
+              }}
+            />
             {view === 'board' ? (
               <Board views={visible} />
             ) : (
